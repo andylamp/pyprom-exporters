@@ -1,6 +1,6 @@
 [project]
 name = "pyprom-exporters"
-version = "0.3.1"
+version = "0.3.2"
 description = "Prometheus exporters for IoT and smart-home devices, including TP-Link Tapo plugs."
 readme = "README.md"
 authors = [{ name = "Andreas A. Grammenos", email = "ag926@cl.cam.ac.uk" }]
@@ -8,33 +8,35 @@ requires-python = ">=3.11"
 license = "Apache-2.0"
 dependencies = [
     "prometheus-client>=0.26.0",
-    "omegaconf>=2.3.1",
-    "python-kasa>=0.11.0.1",
+    "omegaconf>=2.4.0",
+    "python-kasa>=0.13.0",
 ]
 
 [project.optional-dependencies]
 docs = [
     "sphinx>=9.0.4; python_version < '3.12'",
-    "sphinx>=9.1.0; python_version >= '3.12'",
-    "myst-parser>=5.1.0",
+    "sphinx>=9.1.1; python_version >= '3.12' and python_version < '3.13'",
+    "sphinx>=9.2.0; python_version >= '3.13'",
+    "myst-parser>=5.2.0",
     "furo>=2025.12.19",
 ]
 
 [dependency-groups]
-automation = ["PyYAML>=6.0.3"]
+automation = ["PyYAML>=6.0.4"]
 dev = [
     { include-group = "automation" },
-    "ruff>=0.16.9",
-    "pytest>=9.1.1",
+    "ruff>=0.17.6",
+    "pytest>=9.2.0",
     "pytest-xdist>=3.8.0",
     "slipcover>=1.1.0; python_version < '3.15'",
     "genbadge[coverage]>=1.1.3",
-    "prek>=0.5.3",
-    "ty>=0.0.84",
+    "prek>=0.5.12",
+    "ty>=0.0.115",
     "bandit>=1.9.4",
     "sphinx>=9.0.4; python_version < '3.12'",
-    "sphinx>=9.1.0; python_version >= '3.12'",
-    "myst-parser>=5.1.0",
+    "sphinx>=9.1.1; python_version >= '3.12' and python_version < '3.13'",
+    "sphinx>=9.2.0; python_version >= '3.13'",
+    "myst-parser>=5.2.0",
     "furo>=2025.12.19",
 ]
 
@@ -44,7 +46,7 @@ docs = "pyprom_exporters.docs_cli:main"
 benchmark = "pyprom_exporters.benchmarks.scalability:main"
 
 [build-system]
-requires = ["hatchling>=1.32.4"]
+requires = ["hatchling>=1.33.0"]
 build-backend = "hatchling.build"
 
 [tool.ruff]

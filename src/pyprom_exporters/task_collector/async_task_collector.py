@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import math
 import random
+from asyncio import sleep as _sleep
 from itertools import chain, islice
 from typing import TYPE_CHECKING, Literal, TypeVar, cast, overload
 
@@ -67,7 +68,7 @@ async def _retry(  # ruff: ignore[too-many-arguments]
                 msg = f"Task failed after {attempts} attempts."
                 raise RuntimeError(msg) from exc
             # Jitter spreads retry load; it does not protect secrets.
-            await asyncio.sleep(cur_delay + random.random() * jitter)  # ruff: ignore[suspicious-non-cryptographic-random-usage]  # nosec B311
+            await _sleep(cur_delay + random.random() * jitter)  # ruff: ignore[suspicious-non-cryptographic-random-usage]  # nosec B311
             cur_delay *= backoff
 
     message = "Retry attempts must be positive."

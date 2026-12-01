@@ -278,7 +278,7 @@ Use `uv run --locked pytest -n 2` to choose a worker count or `uv run --locked p
 serial debugging. Worker startup can outweigh parallelism benefits for small test selections.
 
 CI tests Python 3.11, 3.12, 3.13, and 3.14. Ruff and ty target the minimum supported version, 3.11.
-Sphinx 9.0.4 is used on Python 3.11; Python 3.12+ uses Sphinx 9.1 or later.
+Sphinx uses compatible version floors: 9.0.4 on Python 3.11, 9.1.1 on Python 3.12, and 9.2.0 on Python 3.13 or later.
 
 The **Code quality and tests** workflow runs on pushes to every branch, pull requests, and manual dispatch.
 Lint/documentation, the four Python test/coverage jobs, and wheel/container smoke tests run in parallel.
