@@ -46,7 +46,7 @@ def test_retries_use_fresh_awaitables_and_exponential_delay(monkeypatch: pytest.
             raise OSError(message)
         return "done"
 
-    monkeypatch.setattr(collector.asyncio, "sleep", AsyncMock(side_effect=delays.append))
+    monkeypatch.setattr(collector, "_sleep", AsyncMock(side_effect=delays.append))
     monkeypatch.setattr(collector.random, "random", lambda: 0.5)
     result = asyncio.run(
         run_tasks_with_retry(
@@ -68,8 +68,8 @@ def test_exhausted_retries_preserve_cause_and_skip_final_sleep(monkeypatch: pyte
         failures.append(failure)
         raise failure
 
-    monkeypatch.setattr(collector.asyncio, "sleep", AsyncMock(side_effect=delays.append))
-    with pytest.raises(ExceptionGroup) as caught:
+    monkeypatch.setattr(collector, "_sleep", AsyncMock(side_effect=delays.append))
+    with pytest.RaisesGroup(pytest.RaisesExc(RuntimeError, match=r"^Task failed after 3 attempts\.$")) as caught:
         asyncio.run(run_tasks_with_retry([AsyncMock(side_effect=factory)], attempts=3, delay=1, jitter=0))
     assert len(failures) == 3
     assert delays == [1, 2]
@@ -89,7 +89,7 @@ def test_non_retryable_failure_is_not_retried() -> None:
         message = "permanent"
         raise ValueError(message)
 
-    with pytest.raises(ExceptionGroup) as caught:
+    with pytest.RaisesGroup(pytest.RaisesExc(ValueError, match="^permanent$")) as caught:
         asyncio.run(run_tasks_with_retry([AsyncMock(side_effect=factory)], retry_exceptions=(OSError,)))
     assert calls == 1
     assert isinstance(caught.value.exceptions[0], ValueError)
@@ -159,7 +159,7 @@ def test_failure_cancels_and_joins_siblings(concurrency: int | None) -> None:
             message = "unavailable"
             raise OSError(message)
 
-        with pytest.raises(ExceptionGroup):
+        with pytest.RaisesGroup(pytest.RaisesExc(RuntimeError, match=r"^Task failed after 1 attempts\.$")):
             await run_tasks_with_retry([blocked, failing], concurrency=concurrency, attempts=1)
         assert cleaned_up.is_set()
 
@@ -366,7 +366,7 @@ def test_child_cancellation_propagates_after_an_earlier_handled_cancellation(
         owner = asyncio.current_task()
         assert owner is not None
         if prior_failure:
-            with pytest.raises(ExceptionGroup):
+            with pytest.RaisesGroup(pytest.RaisesExc(RuntimeError, match=r"^Task failed after 1 attempts\.$")):
                 await run_tasks_with_retry([AsyncMock(side_effect=ValueError)], attempts=1)
         else:
             owner.cancel()
