@@ -12,8 +12,8 @@ import os
 import signal
 import sys
 import threading
-from contextlib import suppress
 from dataclasses import fields
+from functools import partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Event
@@ -21,23 +21,22 @@ from typing import TYPE_CHECKING, cast
 
 from kasa import Credentials
 from omegaconf import DictConfig, ListConfig, OmegaConf
-from prometheus_client import start_http_server
-from prometheus_client.registry import REGISTRY
 
-from pyprom_exporters.config import DEFAULT_CONFIG_FILE, DEFAULT_LOG_LEVEL, PromExporterConfig
+from pyprom_exporters.config import DEFAULT_CONFIG_FILE, DEFAULT_LOG_LEVEL, ExportersConfig, PromExporterConfig
 from pyprom_exporters.exporters.tapo import (
     DEFAULT_REFRESH_INTERVAL,
     TapoDiscoveryOptions,
     TapoExporterOptions,
     TapoPowerPlugPrometheusExporter,
 )
+from pyprom_exporters.metrics_http import register_exporters
+from pyprom_exporters.worker import CollectorWorker, start_workers
 
 if TYPE_CHECKING:
     from concurrent.futures import Future
     from types import FrameType
     from wsgiref.simple_server import WSGIServer
 
-    from pyprom_exporters.exporters.base import BasePrometheusCollector
 
 logger = logging.getLogger(__name__)
 _UNCHANGED = object()
@@ -109,6 +108,21 @@ def load_config(config_path: str) -> DictConfig | ListConfig:
         return config
 
 
+def _config_schema() -> DictConfig:
+    """Build the YAML schema with unresolved credential references.
+
+    Returns
+    -------
+    DictConfig
+        Defaults used for merging and minimal serialization.
+    """
+    discovery = TapoDiscoveryOptions(credentials=Credentials())
+    tapo = TapoExporterOptions(discovery_options=discovery)
+    schema = OmegaConf.structured(PromExporterConfig(exporters=ExportersConfig(tapo=tapo)))
+    schema.exporters.tapo.discovery_options.credentials = None
+    return schema
+
+
 def load_app_config(config_path: str) -> tuple[PromExporterConfig, DictConfig | ListConfig, bool]:
     """Load and merge the application configuration from a YAML file.
 
@@ -125,12 +139,12 @@ def load_app_config(config_path: str) -> tuple[PromExporterConfig, DictConfig | 
     """
     config_p = Path(config_path)
     config_exists = config_p.exists()
+    schema = _config_schema()
     if config_exists:
         config_from_file = load_config(config_path)
     else:
         logger.warning("Config file %s not found, using defaults.", config_path)
-        config_from_file = OmegaConf.structured(PromExporterConfig)
-    schema = OmegaConf.structured(PromExporterConfig)
+        config_from_file = OmegaConf.create({})
 
     if not isinstance(config_from_file, DictConfig):
         message = "The configuration must be a YAML mapping."
@@ -139,8 +153,6 @@ def load_app_config(config_path: str) -> tuple[PromExporterConfig, DictConfig | 
         # Backward-compat: wrap legacy exporter-only config under exporters.tapo.
         config_from_file = OmegaConf.create({"exporters": {"tapo": config_from_file}})
 
-    # Resolve credentials after merging so custom environment keys take effect.
-    schema.exporters.tapo.discovery_options.credentials = None
     # Both inputs are mappings, so merging cannot produce a list or tuple configuration.
     cfg = cast("DictConfig", OmegaConf.merge(schema, config_from_file))
     # Empty option maps explicitly disable families/metrics rather than restoring defaults.
@@ -188,7 +200,11 @@ def parse_args() -> argparse.Namespace:
 
 
 def _split_devices(values: list[str]) -> list[str]:
-    return [device for value in values for device in value.replace(",", " ").split()]
+    devices = [device for value in values for device in value.replace(",", " ").split()]
+    if values and not devices:
+        message = "Device override must contain an IP address or hostname"
+        raise ValueError(message)
+    return devices
 
 
 def _apply_credential_overrides(options: TapoExporterOptions, username: str | None, password: str | None) -> None:
@@ -212,10 +228,7 @@ def apply_env_overrides(app_config: PromExporterConfig) -> None:
 
     env_port = os.getenv("PROMETHEUS_PORT")
     if env_port:
-        try:
-            app_config.prometheus_port = int(env_port)
-        except ValueError:
-            logger.warning("Invalid PROMETHEUS_PORT value: %s", env_port)
+        app_config.prometheus_port = int(env_port)
 
     env_devices = os.getenv("TAPO_PLUG_DEVICES")
     if env_devices:
@@ -284,7 +297,7 @@ def _serialize_config(config: DictConfig | ListConfig, *, minimal: bool) -> str:
     """
     current_container = OmegaConf.to_container(config, resolve=True)
     if minimal:
-        defaults = OmegaConf.structured(PromExporterConfig)
+        defaults = _config_schema()
         defaults_container = OmegaConf.to_container(defaults, resolve=True)
         diff = _diff_config_values(current_container, defaults_container)
         current_container = {} if diff is _UNCHANGED else diff
@@ -338,7 +351,7 @@ def write_config(
         sys.exit(1)
 
 
-async def _cleanup_collectors(collectors: list[BasePrometheusCollector]) -> None:
+async def _cleanup_collectors(collectors: list[CollectorWorker]) -> None:
     results = await asyncio.gather(*(collector.cleanup() for collector in collectors), return_exceptions=True)
     for collector, result in zip(collectors, results, strict=True):
         if isinstance(result, BaseException):
@@ -346,14 +359,11 @@ async def _cleanup_collectors(collectors: list[BasePrometheusCollector]) -> None
 
 
 def cleanup_func(
-    collectors: list[BasePrometheusCollector],
+    collectors: list[CollectorWorker],
     asyncio_loop: asyncio.AbstractEventLoop,
     loop_thread: threading.Thread | None,
 ) -> None:
-    """Unregister collectors and stop their event loop with bounded cleanup."""
-    for collector in collectors:
-        with suppress(KeyError):
-            REGISTRY.unregister(collector)
+    """Close the owned workers and stop their event loop with bounded cleanup."""
     if asyncio_loop.is_closed():
         return
     if asyncio_loop.is_running():
@@ -390,105 +400,6 @@ def graceful_exit_handler(sig_event: Event) -> None:
     signal.signal(signal.SIGTERM, _signal_handler)
 
 
-def register_exporters(
-    prom_port: int, collectors: list[BasePrometheusCollector]
-) -> tuple[WSGIServer, threading.Thread]:
-    """Register collectors and start HTTP serving, rolling back on startup failure.
-
-    Returns
-    -------
-    tuple[WSGIServer, threading.Thread]
-        The running HTTP server and its serving thread.
-
-    """
-    registered: list[BasePrometheusCollector] = []
-    try:
-        for collector in collectors:
-            REGISTRY.register(collector)
-            registered.append(collector)
-        logger.info("Starting Prometheus HTTP server on port %s", prom_port)
-        return start_http_server(prom_port)
-    except BaseException:
-        for collector in registered:
-            REGISTRY.unregister(collector)
-        raise
-
-
-def _get_collector_hosts(collector: BasePrometheusCollector) -> set[str]:
-    """Extract known device hosts for a collector.
-
-    Returns
-    -------
-    set[str]
-        Discovered hosts, or configured hosts when discovery data is unavailable.
-
-    """
-    discovered_devices = getattr(collector, "discovered_devices", None)
-    if isinstance(discovered_devices, dict):
-        return {str(host) for host in discovered_devices}
-
-    options = getattr(collector, "options", None)
-    configured_devices = getattr(options, "devices", None)
-    if isinstance(configured_devices, list):
-        return {str(host) for host in configured_devices}
-
-    return set()
-
-
-def _get_collector_refresh_interval(collector: BasePrometheusCollector) -> int | str | None:
-    """Extract refresh interval from collector options.
-
-    Returns
-    -------
-    int | str | None
-        The interval, None for scrape-triggered updates, or "unknown" if unavailable.
-
-    """
-    options = getattr(collector, "options", None)
-    prometheus_options = getattr(options, "prometheus_options", None)
-    if prometheus_options is None:
-        return "unknown"
-
-    refresh_interval = getattr(prometheus_options, "refresh_interval", "unknown")
-    if refresh_interval is None or isinstance(refresh_interval, int):
-        return refresh_interval
-    return "unknown"
-
-
-def log_startup_summary(collectors: list[BasePrometheusCollector]) -> None:
-    """Log a readable startup summary with key runtime values."""
-    exporter_names = [collector.__class__.__name__ for collector in collectors]
-    hosts: set[str] = set()
-    for collector in collectors:
-        hosts.update(_get_collector_hosts(collector))
-
-    logger.info(
-        ("Startup summary:\n  Registered exporters   : %s (%s)\n  Total devices to scrape: %s"),
-        len(exporter_names),
-        ", ".join(exporter_names) if exporter_names else "none",
-        len(hosts),
-    )
-    for collector in collectors:
-        collector_name = collector.__class__.__name__
-        refresh_interval = _get_collector_refresh_interval(collector)
-        if isinstance(refresh_interval, int):
-            logger.info(
-                "Collector %s automatic polling is enabled (refresh_interval=%ss).",
-                collector_name,
-                refresh_interval,
-            )
-        elif refresh_interval is None:
-            logger.info(
-                "Collector %s automatic polling is disabled (refresh_interval=None); refreshing on scrape.",
-                collector_name,
-            )
-        else:
-            logger.info(
-                "Collector %s automatic polling configuration is unavailable.",
-                collector_name,
-            )
-
-
 def _create_tapo_exporter(
     asyncio_loop: asyncio.AbstractEventLoop,
     options: TapoExporterOptions,
@@ -501,11 +412,6 @@ def _create_tapo_exporter(
         An owned collector whose device initialization has not started.
 
     """
-    if options.discovery_options and options.discovery_options.credentials is None:
-        options.discovery_options.credentials = Credentials(
-            username=os.getenv(options.discovery_options.tapo_username_env_key, ""),
-            password=os.getenv(options.discovery_options.tapo_password_env_key, ""),
-        )
     return TapoPowerPlugPrometheusExporter(options=options, asyncio_loop=asyncio_loop)
 
 
@@ -521,19 +427,15 @@ async def _initialize_tapo_exporter(
 
     """
     options = tapo_exporter.options
-    try:
-        await tapo_exporter.discover()
-        refresh_interval = (
-            options.prometheus_options.refresh_interval if options.prometheus_options else DEFAULT_REFRESH_INTERVAL
-        )
-        if refresh_interval is not None and (
-            options.discovery_options is None or not options.discovery_options.with_update
-        ):
-            await tapo_exporter.update_and_collect()
-        await tapo_exporter.start_background_updates(refresh_interval)
-    except BaseException:
-        await tapo_exporter.cleanup()
-        raise
+    await tapo_exporter.discover()
+    refresh_interval = (
+        options.prometheus_options.refresh_interval if options.prometheus_options else DEFAULT_REFRESH_INTERVAL
+    )
+    if refresh_interval is not None and (
+        options.discovery_options is None or not options.discovery_options.with_update
+    ):
+        await tapo_exporter.update_and_collect()
+    await tapo_exporter.start_background_updates(refresh_interval)
     return tapo_exporter
 
 
@@ -549,7 +451,12 @@ async def tapo_exporter_init(
         The initialized exporter with discovery and optional background polling started.
 
     """
-    return await _initialize_tapo_exporter(_create_tapo_exporter(asyncio_loop, options))
+    collector = _create_tapo_exporter(asyncio_loop, options)
+    try:
+        return await _initialize_tapo_exporter(collector)
+    except BaseException:
+        await collector.cleanup()
+        raise
 
 
 async def _cancel_pending_tasks() -> None:
@@ -573,9 +480,7 @@ def _run_event_loop(asyncio_loop: asyncio.AbstractEventLoop) -> None:
         asyncio_loop.close()
 
 
-def _wait_for_startup(
-    future: Future[TapoPowerPlugPrometheusExporter], termination_sig: Event
-) -> TapoPowerPlugPrometheusExporter | None:
+def _wait_for_startup(future: Future[bool], termination_sig: Event) -> bool | None:
     while not future.done():
         if termination_sig.wait(timeout=0.1) and future.cancel():
             return None
@@ -583,7 +488,7 @@ def _wait_for_startup(
 
 
 def _validate_port(port: int) -> None:
-    if not 1 <= port <= MAX_TCP_PORT:
+    if type(port) is not int or not 1 <= port <= MAX_TCP_PORT:
         message = f"prometheus_port must be between 1 and {MAX_TCP_PORT}."
         raise ValueError(message)
 
@@ -633,6 +538,18 @@ def _configure_app(args: argparse.Namespace) -> PromExporterConfig:
     return app_config
 
 
+def _make_workers(loop: asyncio.AbstractEventLoop, options: ExportersConfig) -> list[CollectorWorker]:
+    """Construct owned workers before scheduling asynchronous initialization.
+
+    Returns
+    -------
+    list[CollectorWorker]
+        Workers and their independently served scrape paths.
+    """
+    tapo = _create_tapo_exporter(loop, options.tapo)
+    return [CollectorWorker("/metrics", tapo, partial(_initialize_tapo_exporter, tapo))]
+
+
 def main() -> None:
     """Run the exporter and release resources on startup failure or termination.
 
@@ -651,7 +568,7 @@ def main() -> None:
 
     exporter_loop = asyncio.new_event_loop()
     loop_thread = threading.Thread(target=_run_event_loop, args=(exporter_loop,), daemon=True)
-    exporter_list: list[BasePrometheusCollector] = []
+    exporter_list: list[CollectorWorker] = []
     termination_sig = Event()
     http_server: WSGIServer | None = None
     http_thread: threading.Thread | None = None
@@ -660,16 +577,14 @@ def main() -> None:
     try:  # ruff: ignore[too-many-statements-in-try-clause]
         graceful_exit_handler(termination_sig)
         loop_thread.start()
-        logger.info("Starting Tapo Prometheus Exporter...")
-        # Own the collector before startup can complete or be cancelled on the other thread.
-        tapo_exporter = _create_tapo_exporter(exporter_loop, app_config.exporters.tapo)
-        exporter_list.append(tapo_exporter)
-        tapo_future = asyncio.run_coroutine_threadsafe(_initialize_tapo_exporter(tapo_exporter), exporter_loop)
-        if _wait_for_startup(tapo_future, termination_sig) is None or termination_sig.is_set():
+        exporter_list = _make_workers(exporter_loop, app_config.exporters)
+        startup = asyncio.run_coroutine_threadsafe(start_workers(exporter_list), exporter_loop)
+        if _wait_for_startup(startup, termination_sig) is None or termination_sig.is_set():
             return
         http_server, http_thread = register_exporters(app_config.prometheus_port, exporter_list)
-        log_startup_summary(exporter_list)
-        logger.info("Monitoring... waiting for a termination signal...")
+        logger.info(
+            "Serving collector paths on port %d: %s", app_config.prometheus_port, [w.path for w in exporter_list]
+        )
         termination_sig.wait()
     except Exception:
         # This CLI boundary reports arbitrary device failures while always releasing resources.
