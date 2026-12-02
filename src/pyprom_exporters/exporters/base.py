@@ -24,6 +24,17 @@ class BasePrometheusCollector(Collector):
     """Abstract base class for Prometheus exporters."""
 
     @abstractmethod
+    def describe(self) -> Iterable[Metric]:
+        """Describe families without touching device I/O during registration.
+
+        Returns
+        -------
+        Iterable[Metric]
+            Empty families for registration.
+        """
+        ...
+
+    @abstractmethod
     def collect(self) -> Iterable[Metric]:
         """Export the metrics in a format suitable for Prometheus.
 
