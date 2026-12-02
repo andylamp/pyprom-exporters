@@ -264,7 +264,7 @@ def test_self_cancellation_propagates(concurrency: int | None) -> None:
 
 @pytest.mark.parametrize("concurrency", [None, 2])
 @pytest.mark.parametrize("return_exceptions", [False, True])
-@pytest.mark.parametrize("cancel_mode", ["raise", "yield", "return"])
+@pytest.mark.parametrize("cancel_mode", ["raise", "yield", "return", "error"])
 def test_self_cancellation_cancels_and_joins_hanging_siblings(
     concurrency: int | None, *, return_exceptions: bool, cancel_mode: str
 ) -> None:
@@ -282,6 +282,9 @@ def test_self_cancellation_cancels_and_joins_hanging_siblings(
                 task.cancel()
                 if cancel_mode == "return":
                     return
+                if cancel_mode == "error":
+                    message = "failure after cancellation was requested"
+                    raise OSError(message)
                 await asyncio.sleep(0)
             raise asyncio.CancelledError
 
@@ -299,6 +302,7 @@ def test_self_cancellation_cancels_and_joins_hanging_siblings(
                 concurrency=concurrency,
                 return_exceptions=return_exceptions,
                 retry_exceptions=(BaseException,),
+                attempts=1,
             )
         )
         with pytest.raises(asyncio.CancelledError):

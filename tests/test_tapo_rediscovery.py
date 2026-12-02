@@ -383,3 +383,126 @@ def test_discovery_failures_release_tracebacks_even_when_logs_are_buffered(
     }
     assert all(record.exc_info is None for record in caplog.records)
     assert all(not isinstance(arg, BaseException) for record in caplog.records for arg in (record.args or ()))
+
+
+@pytest.mark.parametrize("broadcast", [False, True])
+def test_full_rediscovery_waits_for_failed_closes_before_replacing_sessions(
+    monkeypatch: pytest.MonkeyPatch, *, broadcast: bool
+) -> None:
+    """Repeated full discovery cannot grow retired sessions or block healthy known hosts."""
+    bad_host = "192.0.2.1"
+    healthy_host = "192.0.2.2"
+    target = bad_host if broadcast else "plug.example.test"
+    created: dict[str, list[FakeDevice]] = {bad_host: [], healthy_host: []}
+    allow_close = False
+
+    def make_device(host: str) -> FakeDevice:
+        device = FakeDevice(host, "plug", make_features())
+        if host == bad_host:
+
+            def close() -> None:
+                if not allow_close:
+                    message = "Simulated persistent close failure"
+                    raise OSError(message)
+
+            device.disconnect = AsyncMock(side_effect=close)
+        created[host].append(device)
+        return device
+
+    def broadcast_discovery(**_kwargs: object) -> dict[str, FakeDevice]:
+        return {host: make_device(host) for host in created}
+
+    def discover_single(host: str, **_kwargs: object) -> FakeDevice:
+        return make_device(bad_host if host == target else host)
+
+    broadcast_call = AsyncMock(side_effect=broadcast_discovery)
+    monkeypatch.setattr(tapo_module.Discover, "discover", broadcast_call)
+    monkeypatch.setattr(tapo_module.Discover, "discover_single", AsyncMock(side_effect=discover_single))
+    monkeypatch.setattr(
+        tapo_module, "run_tasks_with_retry", partial(tapo_module.run_tasks_with_retry, delay=0, jitter=0)
+    )
+
+    async def exercise() -> None:
+        nonlocal allow_close
+        exporter = make_exporter(devices=[] if broadcast else [target, healthy_host])
+        assert exporter.options.discovery_options is not None
+        exporter.options.discovery_options.perform_discovery = broadcast
+        try:
+            await exporter.discover()
+            retired = created[bad_host][0]
+            for _ in range(3):
+                await exporter.discover()
+                assert created[bad_host] == [retired]
+                assert exporter._pending_disconnects == {id(retired): retired}
+                assert target in exporter._pending_hosts
+                assert exporter.discovered_devices is not None
+                assert set(exporter.discovered_devices) == {healthy_host}
+                power = next(metric for metric in exporter.collect() if metric.name == "current_consumption")
+                assert {sample.labels["host"] for sample in power.samples} == {healthy_host}
+            assert retired.update_calls == 1
+            assert broadcast_call.await_count == int(broadcast)
+            allow_close = True
+            await exporter.discover()
+            assert len(created[bad_host]) == 2
+            assert not exporter._pending_disconnects
+            assert not exporter._pending_hosts
+            assert set(exporter.discovered_devices) == {bad_host, healthy_host}
+        finally:
+            allow_close = True
+            await exporter.cleanup()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("new_alias", [False, True])
+def test_full_rediscovery_closes_all_pending_alias_sessions_before_replacement(
+    monkeypatch: pytest.MonkeyPatch, *, new_alias: bool
+) -> None:
+    """Known and newly resolved aliases cannot accumulate sessions while an old close fails."""
+    targets = ["a.example.test", "b.example.test"]
+    created: list[FakeDevice] = []
+    allow_close = False
+
+    def close() -> None:
+        if not allow_close:
+            message = "Simulated persistent close failure"
+            raise OSError(message)
+
+    def discover_single(host: str, **_kwargs: object) -> FakeDevice:
+        device = FakeDevice(host, "plug", make_features())
+        monkeypatch.setattr(device, "mac", "00:11:22:33:44:55", raising=False)
+        device.disconnect = AsyncMock(side_effect=close)
+        created.append(device)
+        return device
+
+    monkeypatch.setattr(tapo_module.Discover, "discover_single", AsyncMock(side_effect=discover_single))
+    monkeypatch.setattr(
+        tapo_module, "run_tasks_with_retry", partial(tapo_module.run_tasks_with_retry, delay=0, jitter=0)
+    )
+
+    async def exercise() -> None:
+        nonlocal allow_close
+        exporter = make_exporter(devices=targets[:1] if new_alias else targets)
+        assert exporter.options.discovery_options is not None
+        exporter.options.discovery_options.perform_discovery = False
+        try:
+            await exporter.discover()
+            exporter.options.devices = targets
+            for _ in range(3):
+                await exporter.discover()
+                assert len(created) == 2
+                assert len(exporter._pending_disconnects) == 2
+                assert not exporter.discovered_devices
+            assert [device.update_calls for device in created] == [1, 0]
+            allow_close = True
+            await exporter.discover()
+            assert len(created) == 4
+            assert not exporter._pending_disconnects
+            assert not exporter._retired_devices
+            assert exporter.discovered_devices is not None
+            assert len(exporter.discovered_devices) == 1
+        finally:
+            allow_close = True
+            await exporter.cleanup()
+
+    asyncio.run(exercise())

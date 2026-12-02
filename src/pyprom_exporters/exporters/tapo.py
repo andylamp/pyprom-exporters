@@ -536,7 +536,9 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
                 }
                 self._inventory_count = 0
                 self._metrics_dirty = True
+            previous_targets = set(self._discovery_hosts.values())
             await self._disconnect_devices()
+            self._retain_failed_discovery_closes()
             self.discovered_devices = {}
             self._discovery_hosts.clear()
             self._last_successful_updates.clear()
@@ -547,7 +549,13 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
             if options is None:
                 message = "Discovery options are not set"
                 raise ValueError(message)
-            if options.perform_discovery:
+            targets = set(self.options.devices)
+            if options.perform_discovery and self._pending_disconnects:
+                # Broadcast discovery cannot exclude hosts whose previous sessions remain open.
+                targets.update(previous_targets)
+                targets.update(self._retired_devices)
+                logger.warning("Deferring broadcast discovery until retired sessions close.")
+            elif options.perform_discovery:
                 self.discovered_devices = await Discover.discover(
                     target=options.target,
                     credentials=options.credentials,
@@ -562,9 +570,7 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
                 )
                 self._discovery_hosts = {device.host: device.host for device in self.discovered_devices.values()}
 
-            self._pending_hosts = dict.fromkeys(
-                sorted(set(self.options.devices) - self.discovered_devices.keys()), 0.0
-            )
+            self._pending_hosts = dict.fromkeys(sorted(targets - self.discovered_devices.keys()), 0.0)
             for host in self._pending_hosts:
                 self._seed_missing_host(host)
             await self._discover_configured_devices(full_scan=True)
@@ -578,6 +584,89 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
             metrics = self._build_metrics()
             with self._metrics_lock:
                 self._latest_metrics = metrics
+
+    def _retain_failed_discovery_closes(self) -> None:
+        """Keep source targets for sessions that could not close before inventory replacement."""
+        retained = {id(device) for device in self._retired_devices.values()}
+        for identifier, device in self._pending_disconnects.items():
+            if identifier not in retained:
+                target = self._discovery_hosts.get(device.host, device.host)
+                self._retired_devices.setdefault(target, device)
+
+    def _session_key(self, device: Device) -> tuple[str, str]:
+        """Identify sessions sharing a physical device, falling back to the host.
+
+        Returns
+        -------
+        tuple[str, str]
+            The identity kind and value used to group pending closes.
+        """
+        identity = self._device_identity(device)
+        return ("mac", identity) if identity is not None else ("host", device.host)
+
+    def _recovery_key(self, host: str) -> tuple[str, str]:
+        """Find the previous physical identity for a configured recovery target.
+
+        Returns
+        -------
+        tuple[str, str]
+            A session key shared by known aliases of the recovery target.
+        """
+        if (retired := self._retired_devices.get(host)) is not None:
+            return self._session_key(retired)
+        with self._metrics_lock:
+            previous_host = self._health_hosts.get(host, host)
+            snapshot = self._device_snapshots.get(previous_host)
+            if snapshot is not None and snapshot.identity is not None:
+                return "mac", snapshot.identity
+        return "host", previous_host
+
+    def _recovery_close_groups(
+        self, hosts: list[str], pending: dict[tuple[str, str], list[Device]]
+    ) -> dict[str, list[Device]]:
+        """Assign each pending session group to one worker even when targets are aliases.
+
+        Returns
+        -------
+        dict[str, list[Device]]
+            Selected targets and the sessions that must close before discovery.
+        """
+        selected: dict[str, list[Device]] = {}
+        seen: set[tuple[str, str]] = set()
+        for host in hosts:
+            key = self._recovery_key(host)
+            sessions = pending.get(key, [])
+            if sessions and key in seen:
+                self._pending_hosts.pop(host, None)
+                continue
+            if sessions:
+                seen.add(key)
+            selected[host] = sessions
+        return selected
+
+    async def _defer_discovered_device(
+        self, host: str, device: Device, pending: dict[tuple[str, str], list[Device]]
+    ) -> bool:
+        """Close a newly resolved alias instead of replacing an unclosed physical session.
+
+        Returns
+        -------
+        bool
+            Whether recovery must wait for a previously owned session to close.
+        """
+        key = self._session_key(device)
+        blocking = next((old for old in pending.get(key, []) if id(old) in self._pending_disconnects), None)
+        if blocking is None:
+            return False
+        self._retired_devices.setdefault(host, blocking)
+        self._retain_health_target(host, blocking)
+        if id(device) not in self._pending_disconnects:
+            self._pending_disconnects[id(device)] = device
+            # Replace the list so another worker can finish its current close group safely.
+            pending[key] = [*pending[key], device]
+            await self._disconnect_device(device)
+            self._pending_disconnects.pop(id(device), None)
+        return True
 
     async def _discover_configured_devices(self, *, full_scan: bool = False) -> None:
         """Retry one wave of missing hosts with fair per-host cooldowns.
@@ -593,6 +682,9 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
             return
 
         devices = self.discovered_devices
+        pending: dict[tuple[str, str], list[Device]] = {}
+        for device in self._pending_disconnects.values():
+            pending.setdefault(self._session_key(device), []).append(device)
         identities: dict[str, Device] = {}
         for device in devices.values():
             if (identity := self._device_identity(device)) is not None:
@@ -600,7 +692,7 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
 
         async def discover_host(host: str) -> None:
             try:
-                await self._close_retired_device(host)
+                await self._close_retired_device(host, close_groups[host])
                 async with asyncio.timeout(float(options.discovery_timeout)):
                     device = await Discover.discover_single(
                         host=host,
@@ -611,7 +703,7 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
                         on_discovered_raw=self.callbacks.on_discovered_raw,
                         on_unsupported=self.callbacks.on_unsupported,
                     )
-                if device is not None:
+                if device is not None and not await self._defer_discovered_device(host, device, pending):
                     await self._retain_discovered_device(host, device, devices, identities)
             except Exception as exc:  # ruff: ignore[blind-except]
                 # Isolate expected per-host failures without retaining traceback graphs
@@ -629,15 +721,21 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
                 if ready_at <= now
             ]
         )
+        close_groups = self._recovery_close_groups(hosts, pending)
         try:
             await run_tasks_with_retry(
-                (lambda host=host: discover_host(host) for host in hosts),
+                (lambda host=host: discover_host(host) for host in close_groups),
                 concurrency=self.options.max_concurrent_devices,
                 attempts=1,
             )
         finally:
+            self._retired_devices = {
+                host: device
+                for host, device in self._retired_devices.items()
+                if id(device) in self._pending_disconnects
+            }
             retry_at = time.monotonic() + REDISCOVERY_INTERVAL
-            for host in hosts:
+            for host in close_groups:
                 if host in self._pending_hosts:
                     self._pending_hosts.pop(host)
                     self._pending_hosts[host] = retry_at
@@ -889,12 +987,16 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
         async with asyncio.timeout(min(self.options.update_timeout, DISCONNECT_TIMEOUT)):
             await device.disconnect()
 
-    async def _close_retired_device(self, host: str) -> None:
-        """Close a retired session before allocating another for the same discovery target."""
-        if (device := self._retired_devices.get(host)) is not None:
-            await self._disconnect_device(device)
-            self._pending_disconnects.pop(id(device), None)
-            self._retired_devices.pop(host, None)
+    async def _close_retired_device(self, host: str, devices: list[Device] | None = None) -> None:
+        """Close every retired alias session before allocating a replacement."""
+        if devices is None:
+            retired = self._retired_devices.get(host)
+            devices = [retired] if retired is not None else []
+        for device in devices:
+            if id(device) in self._pending_disconnects:
+                await self._disconnect_device(device)
+                self._pending_disconnects.pop(id(device), None)
+        self._retired_devices.pop(host, None)
 
     @staticmethod
     def collect_from_plug_device(
