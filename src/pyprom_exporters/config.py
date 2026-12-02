@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from pyprom_exporters.exporters.tapo import TapoExporterOptions
+from pyprom_exporters.exporters.unifi_air import UniFiAirOptions
 
 DEFAULT_CONFIG_FILE = "config.yaml"
 DEFAULT_PROMETHEUS_PORT = 8090
@@ -20,6 +21,8 @@ class ExportersConfig:
 
     tapo: TapoExporterOptions = field(default_factory=TapoExporterOptions)
     """Tapo exporter configuration."""
+    unifi_air: UniFiAirOptions = field(default_factory=UniFiAirOptions)
+    """Optional UniFi Protect air-quality worker."""
 
 
 @dataclass
