@@ -20,6 +20,7 @@ from threading import Event
 from typing import TYPE_CHECKING, cast
 
 from kasa import Credentials
+from kasa.exceptions import KasaException
 from omegaconf import DictConfig, ListConfig, OmegaConf
 
 from pyprom_exporters.config import DEFAULT_CONFIG_FILE, DEFAULT_LOG_LEVEL, ExportersConfig, PromExporterConfig
@@ -29,6 +30,7 @@ from pyprom_exporters.exporters.tapo import (
     TapoExporterOptions,
     TapoPowerPlugPrometheusExporter,
 )
+from pyprom_exporters.exporters.unifi_air import UniFiAirCollector
 from pyprom_exporters.metrics_http import register_exporters
 from pyprom_exporters.worker import CollectorWorker, start_workers
 
@@ -161,6 +163,9 @@ def load_app_config(config_path: str) -> tuple[PromExporterConfig, DictConfig | 
         configured = OmegaConf.select(config_from_file, path)
         if isinstance(configured, DictConfig) and not configured:
             OmegaConf.update(cfg, path, {}, merge=False)
+    if not cfg.exporters.tapo.enabled and cfg.exporters.tapo.discovery_options is not None:
+        # Disabled backends never need to resolve their environment credentials.
+        cfg.exporters.tapo.discovery_options.credentials = Credentials()
     app_config = cast("PromExporterConfig", OmegaConf.to_object(cfg))
     return app_config, cfg, config_exists
 
@@ -230,6 +235,9 @@ def apply_env_overrides(app_config: PromExporterConfig) -> None:
     if env_port:
         app_config.prometheus_port = int(env_port)
 
+    if not app_config.exporters.tapo.enabled:
+        return
+
     env_devices = os.getenv("TAPO_PLUG_DEVICES")
     if env_devices:
         app_config.exporters.tapo.devices = _split_devices([env_devices])
@@ -244,6 +252,9 @@ def apply_cli_overrides(app_config: PromExporterConfig, args: argparse.Namespace
 
     if args.prometheus_port is not None:
         app_config.prometheus_port = args.prometheus_port
+
+    if not app_config.exporters.tapo.enabled:
+        return
 
     if args.tapo_plug_devices is not None:
         app_config.exporters.tapo.devices = _split_devices(args.tapo_plug_devices)
@@ -436,6 +447,10 @@ async def _initialize_tapo_exporter(
     ):
         await tapo_exporter.update_and_collect()
     await tapo_exporter.start_background_updates(refresh_interval)
+    if refresh_interval is None:
+        logger.info("Tapo ready for live probing on scrape")
+    else:
+        logger.info("Tapo polling every %d seconds", refresh_interval)
     return tapo_exporter
 
 
@@ -501,11 +516,19 @@ def _load_effective_config(args: argparse.Namespace) -> PromExporterConfig:
     PromExporterConfig
         The merged configuration with a validated HTTP port.
 
+    Raises
+    ------
+    ValueError
+        If all collectors are disabled.
+
     """
     app_config, _, _ = load_app_config(args.config)
     apply_env_overrides(app_config)
     apply_cli_overrides(app_config, args)
     _validate_port(app_config.prometheus_port)
+    if not (app_config.exporters.tapo.enabled or app_config.exporters.unifi_air.enabled):
+        message = "Enable at least one exporter"
+        raise ValueError(message)
     return app_config
 
 
@@ -546,8 +569,16 @@ def _make_workers(loop: asyncio.AbstractEventLoop, options: ExportersConfig) -> 
     list[CollectorWorker]
         Workers and their independently served scrape paths.
     """
-    tapo = _create_tapo_exporter(loop, options.tapo)
-    return [CollectorWorker("/metrics", tapo, partial(_initialize_tapo_exporter, tapo))]
+    workers = []
+    if options.tapo.enabled:
+        tapo = _create_tapo_exporter(loop, options.tapo)
+        # During mixed startup the ready Protect worker can serve while Tapo discovery retries.
+        retry_on = (OSError, KasaException) if options.unifi_air.enabled else ()
+        workers.append(CollectorWorker("/metrics/tapo", tapo, partial(_initialize_tapo_exporter, tapo), retry_on))
+    if options.unifi_air.enabled:
+        air = UniFiAirCollector(options.unifi_air)
+        workers.append(CollectorWorker("/metrics/unifi-air-quality", air, air.start))
+    return workers
 
 
 def main() -> None:

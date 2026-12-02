@@ -1,12 +1,13 @@
 [project]
 name = "pyprom-exporters"
-version = "0.3.2"
+version = "0.4.0"
 description = "Prometheus exporters for IoT and smart-home devices, including TP-Link Tapo plugs."
 readme = "README.md"
 authors = [{ name = "Andreas A. Grammenos", email = "ag926@cl.cam.ac.uk" }]
 requires-python = ">=3.11"
 license = "Apache-2.0"
 dependencies = [
+    "aiohttp>=3.14.5",
     "prometheus-client>=0.26.0",
     "omegaconf>=2.4.0",
     "python-kasa>=0.13.0",
@@ -25,6 +26,7 @@ docs = [
 automation = ["PyYAML>=6.0.4"]
 dev = [
     { include-group = "automation" },
+    "cryptography>=50.0.2",  # Generate ephemeral certificates for Protect HTTPS tests.
     "ruff>=0.17.6",
     "pytest>=9.2.0",
     "pytest-xdist>=3.8.0",
@@ -44,6 +46,7 @@ dev = [
 prom-exporter = "pyprom_exporters.prom_exporter:main"
 docs = "pyprom_exporters.docs_cli:main"
 benchmark = "pyprom_exporters.benchmarks.scalability:main"
+benchmark-http = "pyprom_exporters.benchmarks.http:main"
 
 [build-system]
 requires = ["hatchling>=1.33.0"]

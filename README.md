@@ -4,17 +4,21 @@
 [![Release](https://github.com/andylamp/pyprom-exporters/actions/workflows/release.yml/badge.svg)](https://github.com/andylamp/pyprom-exporters/actions/workflows/release.yml)
 [![Coverage](https://raw.githubusercontent.com/andylamp/pyprom-exporters/coverage-badges/coverage.svg)](https://github.com/andylamp/pyprom-exporters/actions/workflows/ci.yml)
 
-Python Prometheus Exporters (`pyprom-exporters`) is a small Python package that exposes Prometheus
-metrics for IoT / smart-home
-devices.
+One `prom-exporter` process exposes readings from TP-Link Tapo plugs and Ubiquiti Protect air-quality sensors.
+Each enabled backend has its own asyncio worker, Prometheus registry and HTTP path.
 
-The current concrete exporter targets TP-Link Tapo smart plugs via `python-kasa`.
+**Upgrading from 0.3.x:** Set the existing Tapo job's `metrics_path` to `/metrics/tapo` when upgrading the image.
+The old `/metrics` path returns 404. Keep the job name and target address to preserve series history.
+For rollback, restore the previous image, scrape path and exporter YAML together. Version 0.3.x predates the
+`unifi_air` section and the Tapo `enabled` option.
 
 ## What It Does
 
 - Discovers Tapo devices on your LAN (UDP broadcast) and/or monitors an explicit list of device IPs.
 - Updates device state with bounded asynchronous workers, isolating failed devices.
-- Exposes metrics via a Prometheus HTTP endpoint.
+- Polls one UniFi Protect console for all adopted `UP-AirQuality` sensors when enabled.
+- Serves Tapo on `/metrics/tapo` and UniFi on `/metrics/unifi-air-quality`.
+  [UniFi setup and metric units](docs/unifi-air-quality.md).
 
 ## How It Works
 
@@ -80,7 +84,7 @@ uv run prom-exporter --log-level WARNING
 
 1. Scrape metrics:
 
-- `http://localhost:8090/metrics`
+- `http://localhost:8090/metrics/tapo`
 
 ### Environment Variable Overrides
 
@@ -194,8 +198,14 @@ Example `prometheus.yml`:
 ```yaml
 scrape_configs:
   - job_name: pyprom-exporters
+    metrics_path: /metrics/tapo
     scrape_interval: 30s
     scrape_timeout: 15s  # Allow headroom above the exporter's 10-second device wait.
+    static_configs:
+      - targets: ["<exporter-host>:8090"]
+  # Include when exporters.unifi_air.enabled is true.
+  - job_name: pyprom-exporters-unifi
+    metrics_path: /metrics/unifi-air-quality
     static_configs:
       - targets: ["<exporter-host>:8090"]
 ```
@@ -366,6 +376,11 @@ The report covers healthy devices, authentication failures, transient retries, m
 concurrency and task counts, and Python allocation measurements. Timing and memory measurements
 run separately to keep allocation tracing out of the timing results. These measurements
 characterize application overhead; they do not certify physical fleet capacity.
+
+To measure overlapping HTTP scrapes across both workers, run `uv run --locked benchmark-http`.
+It runs Tapo-only, UniFi-only and mixed fleets of 1, 10, 100 and 1,000 simulated devices, with a local HTTP listener,
+and writes a self-contained HTML report and JSON measurements under `report/`. Use `--sizes`, `--clients` and
+`--repeats` to vary the workload. Compare the per-path latency, loop lag, peak traced allocations and controller requests.
 
 ### Coverage
 
