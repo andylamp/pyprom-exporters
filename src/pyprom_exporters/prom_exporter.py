@@ -225,21 +225,21 @@ def _apply_credential_overrides(options: TapoExporterOptions, username: str | No
     )
 
 
-def apply_env_overrides(app_config: PromExporterConfig) -> None:
+def apply_env_overrides(app_config: PromExporterConfig, args: argparse.Namespace | None = None) -> None:
     """Apply environment variable overrides to the application configuration."""
     env_log_level = os.getenv("PYPROM_EXPORTERS_LOG_LEVEL") or os.getenv("LOG_LEVEL")
     if env_log_level:
         app_config.log_level = env_log_level
 
     env_port = os.getenv("PROMETHEUS_PORT")
-    if env_port:
+    if env_port and (args is None or args.prometheus_port is None):
         app_config.prometheus_port = int(env_port)
 
     if not app_config.exporters.tapo.enabled:
         return
 
     env_devices = os.getenv("TAPO_PLUG_DEVICES")
-    if env_devices:
+    if env_devices and (args is None or args.tapo_plug_devices is None):
         app_config.exporters.tapo.devices = _split_devices([env_devices])
 
     _apply_credential_overrides(app_config.exporters.tapo, os.getenv("TAPO_USERNAME"), os.getenv("TAPO_PASSWORD"))
@@ -523,7 +523,7 @@ def _load_effective_config(args: argparse.Namespace) -> PromExporterConfig:
 
     """
     app_config, _, _ = load_app_config(args.config)
-    apply_env_overrides(app_config)
+    apply_env_overrides(app_config, args)
     apply_cli_overrides(app_config, args)
     _validate_port(app_config.prometheus_port)
     if not (app_config.exporters.tapo.enabled or app_config.exporters.unifi_air.enabled):
