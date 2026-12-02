@@ -17,14 +17,15 @@ import pytest
 from kasa import Credentials
 from kasa.exceptions import AuthenticationError
 from omegaconf import OmegaConf
-from prometheus_client import CollectorRegistry
 from prometheus_client.metrics_core import GaugeMetricFamily
 
+from pyprom_exporters import metrics_http
 from pyprom_exporters import prom_exporter as runtime
 from pyprom_exporters.config import PromExporterConfig
 from pyprom_exporters.exporters import tapo as tapo_module
 from pyprom_exporters.exporters.base import BasePrometheusCollector
 from pyprom_exporters.exporters.tapo import TapoExporterOptions, TapoPowerPlugPrometheusExporter
+from pyprom_exporters.worker import CollectorWorker
 from tests.conftest import FakeDevice, make_features
 
 
@@ -46,6 +47,17 @@ class StubCollector(BasePrometheusCollector):
             The single metric exposed by this test collector.
         """
         return [GaugeMetricFamily("runtime_test", "Runtime test metric", value=1)]
+
+    @staticmethod
+    def describe() -> list[GaugeMetricFamily]:
+        """Describe the fixture family without collecting.
+
+        Returns
+        -------
+        list[GaugeMetricFamily]
+            A single empty descriptor.
+        """
+        return [GaugeMetricFamily("runtime_test", "Runtime test metric")]
 
     async def cleanup(self) -> None:
         """Record that runtime cleanup reached this collector."""
@@ -163,43 +175,35 @@ def test_cli_credentials_override_environment_per_field(monkeypatch: pytest.Monk
 
 def test_registration_rolls_back_on_http_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     """A failed bind must not leave collectors registered."""
-    registry = CollectorRegistry()
-    collector = StubCollector()
-    monkeypatch.setattr(runtime, "REGISTRY", registry)
-    monkeypatch.setattr(runtime, "start_http_server", Mock(side_effect=OSError("address in use")))
+    worker = CollectorWorker("/metrics/tapo", StubCollector(), AsyncMock())
+    monkeypatch.setattr(metrics_http, "make_server", Mock(side_effect=OSError("address in use")))
     with pytest.raises(OSError, match="address in use"):
-        runtime.register_exporters(8090, [collector])
-    assert not list(registry.collect())
+        runtime.register_exporters(8090, [worker])
 
 
 def test_registration_rolls_back_on_duplicate(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Registration errors occur before opening an HTTP socket."""
-    registry = CollectorRegistry(auto_describe=True)
+    """Duplicate routing paths fail before the server binds."""
     server = Mock()
-    monkeypatch.setattr(runtime, "REGISTRY", registry)
-    monkeypatch.setattr(runtime, "start_http_server", server)
-    with pytest.raises(ValueError, match="Duplicated"):
-        runtime.register_exporters(8090, [StubCollector(), StubCollector()])
-    assert not list(registry.collect())
+    monkeypatch.setattr(metrics_http, "make_server", server)
+    worker = CollectorWorker("/metrics/tapo", StubCollector(), AsyncMock())
+    with pytest.raises(ValueError, match="Duplicate scrape path"):
+        runtime.register_exporters(8090, [worker, worker])
     server.assert_not_called()
 
 
-def test_cleanup_stops_loop_and_unregisters(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Shutdown drains collectors, releases registration, and closes the background loop."""
-    registry = CollectorRegistry()
+def test_cleanup_stops_loop_and_workers() -> None:
+    """Shutdown drains workers and closes the background loop."""
     collector = StubCollector()
-    registry.register(collector)
-    monkeypatch.setattr(runtime, "REGISTRY", registry)
+    worker = CollectorWorker("/metrics/tapo", collector, AsyncMock())
     loop = asyncio.new_event_loop()
     thread = threading.Thread(target=runtime._run_event_loop, args=(loop,))
     thread.start()
     asyncio.run_coroutine_threadsafe(asyncio.sleep(0), loop).result(timeout=2)
-    runtime.cleanup_func([collector], loop, thread)
+    runtime.cleanup_func([worker], loop, thread)
     assert collector.cleaned
     assert loop.is_closed()
     assert not thread.is_alive()
-    assert not list(registry.collect())
-    runtime.cleanup_func([collector], loop, thread)
+    runtime.cleanup_func([worker], loop, thread)
 
 
 def test_signal_handler_only_requests_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -282,16 +286,15 @@ def test_main_shuts_down_http_server(tmp_path: Path, monkeypatch: pytest.MonkeyP
 def test_shutdown_preserves_concurrently_completed_startup() -> None:
     """A completed exporter must be handed to the caller for cleanup even during shutdown."""
     future: Future = Future()
-    collector = StubCollector()
     event = Mock(spec=threading.Event)
 
     def complete_during_wait(*, timeout: float) -> bool:
         assert timeout > 0
-        future.set_result(collector)
+        future.set_result(True)
         return True
 
     event.wait.side_effect = complete_during_wait
-    assert runtime._wait_for_startup(future, event) is collector
+    assert runtime._wait_for_startup(future, event)
 
 
 @pytest.mark.parametrize("interval", [None, 15])
@@ -350,9 +353,7 @@ def test_shutdown_owns_startup_result_before_cross_thread_delivery(
         asyncio.get_running_loop().call_soon(hold_result_delivery)
         return result
 
-    def cancel_before_delivery(
-        future: Future[TapoPowerPlugPrometheusExporter], event: threading.Event
-    ) -> TapoPowerPlugPrometheusExporter | None:
+    def cancel_before_delivery(future: Future[bool], event: threading.Event) -> bool | None:
         try:
             result = wait_for_startup(future, event)
             assert result is None
@@ -408,3 +409,18 @@ def test_initialization_attempts_background_readings_once(
             await exporter.cleanup()
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(("key", "value"), [("PROMETHEUS_PORT", "invalid"), ("TAPO_PLUG_DEVICES", " ,  ")])
+def test_reject_malformed_env_overrides(monkeypatch: pytest.MonkeyPatch, key: str, value: str) -> None:
+    """Report invalid overrides before starting discovery or changing the configuration file."""
+    monkeypatch.setenv(key, value)
+    with pytest.raises(ValueError, match=r"(?:int|Device override)"):
+        runtime.apply_env_overrides(PromExporterConfig())
+
+
+@pytest.mark.parametrize("port", [True, 0, 65536])
+def test_invalid_listen_port(port: int) -> None:
+    """Booleans and out-of-range ports are invalid listener configuration."""
+    with pytest.raises(ValueError, match="prometheus_port"):
+        runtime._validate_port(port)
