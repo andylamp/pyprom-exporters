@@ -81,11 +81,18 @@ class TapoPrometheusOptions(BasePrometheusOptions):
 
         """
         if self.refresh_interval is not None and (
-            not math.isfinite(self.refresh_interval) or self.refresh_interval <= 0
+            isinstance(self.refresh_interval, bool)
+            or not isinstance(self.refresh_interval, int)
+            or self.refresh_interval <= 0
         ):
-            message = "refresh_interval must be positive or None"
+            message = "refresh_interval must be a positive integer or None"
             raise ValueError(message)
-        if not math.isfinite(self.scrape_timeout) or self.scrape_timeout <= 0:
+        if (
+            isinstance(self.scrape_timeout, bool)
+            or not isinstance(self.scrape_timeout, (int, float))
+            or not math.isfinite(self.scrape_timeout)
+            or self.scrape_timeout <= 0
+        ):
             message = "scrape_timeout must be finite and positive"
             raise ValueError(message)
 
@@ -326,6 +333,8 @@ class TapoExporterOptions:
     """Deadline for one complete SDK update, including its native retries, in seconds."""
     per_device_family_metrics: TapoDeviceFamilyMetrics | None = None
     """Metrics to be collected per device family."""
+    enabled: bool = True
+    """Whether the runtime starts the Tapo collector."""
 
     def __post_init__(self) -> None:
         """Post-initialization to ensure discovery options are set.
@@ -453,6 +462,17 @@ class TapoDeviceSnapshot:
     update_timeouts_total: int = 0
 
 
+@dataclass(frozen=True)
+class TapoMetricsSnapshot:
+    """One generation of immutable readings and exporter status for rendering."""
+
+    devices: tuple[TapoDeviceSnapshot, ...]
+    inventory_count: int
+    refresh_duration: float
+    refresh_in_progress: bool
+    scrape_timeouts: int
+
+
 @dataclass
 class TapoDeviceUpdateResult:
     """Result of attempting to update a device."""
@@ -493,6 +513,7 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
         self._latest_metrics: list[Metric] = []
         self._device_snapshots: dict[str, TapoDeviceSnapshot] = {}
         self._health_hosts: dict[str, str] = {}
+        self._metrics_generation = 0
         self._metrics_dirty = True
         self._inventory_count = 0
         self._refresh_in_progress = False
@@ -535,7 +556,7 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
                     for host, snapshot in self._device_snapshots.items()
                 }
                 self._inventory_count = 0
-                self._metrics_dirty = True
+                self._invalidate_metrics()
             previous_targets = set(self._discovery_hosts.values())
             await self._disconnect_devices()
             self._retain_failed_discovery_closes()
@@ -581,9 +602,8 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
             if self._closed:
                 return
             # Publish discovery readings without another device update, including in live mode.
-            metrics = self._build_metrics()
-            with self._metrics_lock:
-                self._latest_metrics = metrics
+            self._prepare_metric_snapshot()
+            await asyncio.to_thread(self._cached_metrics)
 
     def _retain_failed_discovery_closes(self) -> None:
         """Keep source targets for sessions that could not close before inventory replacement."""
@@ -798,7 +818,7 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
         with self._metrics_lock:
             self._refresh_in_progress = True
             self._inventory_count = len(self.discovered_devices)
-            self._metrics_dirty = True
+            self._invalidate_metrics()
         try:
             devices = list(self.discovered_devices.values())
             known_ids = {id(device) for device in devices}
@@ -821,7 +841,7 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
                 self._refresh_in_progress = False
                 self._refresh_duration = time.monotonic() - started
                 self._inventory_count = len(self.discovered_devices or {})
-                self._metrics_dirty = True
+                self._invalidate_metrics()
             self._refresh_ready.set()
 
     async def _retry_failed_devices(self, devices: list[Device]) -> None:
@@ -866,7 +886,8 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
                 return
             await self._update_devices()
             if not self._closed:
-                self._build_metrics()
+                self._prepare_metric_snapshot()
+                await asyncio.to_thread(self._cached_metrics)
 
     async def _background_update_loop(self, interval: float) -> None:
         """Refresh at a fixed delay after each completed update pass."""
@@ -975,7 +996,7 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
         self._pending_hosts[host] = time.monotonic() + REDISCOVERY_INTERVAL
         with self._metrics_lock:
             self._inventory_count = len(self.discovered_devices or {})
-            self._metrics_dirty = True
+            self._invalidate_metrics()
         try:
             await self._close_retired_device(host)
         except Exception as exc:  # ruff: ignore[blind-except]
@@ -1108,6 +1129,7 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
                     self._latest_metrics = []
                     self._device_snapshots.clear()
                     self._health_hosts.clear()
+                    self._metrics_generation += 1
                     self._metrics_dirty = False
             self.discovered_devices = {}
             self._last_successful_updates.clear()
@@ -1167,7 +1189,7 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
         with self._metrics_lock:
             key = self._health_hosts.setdefault(host, host)
             self._device_snapshots.setdefault(key, TapoDeviceSnapshot(host=key))
-            self._metrics_dirty = True
+            self._invalidate_metrics()
 
     def _prune_diagnostic_history(self) -> None:
         """Discard targets removed by an explicit full inventory replacement."""
@@ -1187,7 +1209,7 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
             self._device_snapshots = {
                 host: snapshot for host, snapshot in self._device_snapshots.items() if host in retained_hosts
             }
-            self._metrics_dirty = True
+            self._invalidate_metrics()
 
     def _retain_health_target(self, target: str, device: Device) -> None:
         """Move shared diagnostic history when discovery resolves an alias to a new address."""
@@ -1233,7 +1255,7 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
             self._health_hosts[target] = device.host
             self._device_snapshots[device.host] = current
             self._inventory_count = len(self.discovered_devices or {})
-            self._metrics_dirty = True
+            self._invalidate_metrics()
 
     def _move_health_aliases(self, previous_host: str, host: str) -> None:
         """Keep existing aliases attached to their shared diagnostic history."""
@@ -1258,7 +1280,7 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
         )
         with self._metrics_lock:
             self._device_snapshots[device.host] = snapshot
-            self._metrics_dirty = True
+            self._invalidate_metrics()
 
     def _record_device_snapshot(
         self, device: Device, started: float, *, success: bool, timed_out: bool = False
@@ -1282,7 +1304,7 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
                 update_failures_total=previous.update_failures_total + (not success),
                 update_timeouts_total=previous.update_timeouts_total + timed_out,
             )
-            self._metrics_dirty = True
+            self._invalidate_metrics()
 
     @staticmethod
     def _operational_families() -> dict[str, GaugeMetricFamily | CounterMetricFamily]:
@@ -1316,8 +1338,8 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
             yield metric.get_metric()
         yield from self._operational_families().values()
 
-    def _render_metrics(self) -> list[Metric]:
-        """Aggregate immutable device snapshots while the metric cache lock is held.
+    def _render_metrics(self, snapshot: TapoMetricsSnapshot) -> list[Metric]:
+        """Aggregate a captured generation without holding the cache lock.
 
         Returns
         -------
@@ -1327,44 +1349,84 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
         definitions = self._metric_definitions()
         families = {metric_type: metric.get_metric() for metric_type, metric in definitions.items()}
         operational = self._operational_families()
-        for snapshot in self._device_snapshots.values():
-            if (dump := snapshot.dump) is not None:
+        for device in snapshot.devices:
+            if (dump := device.dump) is not None:
                 for metric_type, definition in definitions.items():
                     if (value := getattr(dump, str(metric_type), None)) is not None:
                         labels = [str(getattr(dump, label) or "unknown") for label in definition.labels]
                         families[metric_type].add_metric(labels, value)
             for field_name in DEVICE_HEALTH_METRICS:
                 operational[f"tapo_device_{field_name}"].add_metric(
-                    [snapshot.host, snapshot.alias], float(getattr(snapshot, field_name))
+                    [device.host, device.alias], float(getattr(device, field_name))
                 )
-        operational["tapo_refresh_duration_seconds"].add_metric([], self._refresh_duration)
-        operational["tapo_refresh_in_progress"].add_metric([], float(self._refresh_in_progress))
-        operational["tapo_scrape_refresh_timeouts_total"].add_metric([], self._scrape_timeouts)
+        operational["tapo_refresh_duration_seconds"].add_metric([], snapshot.refresh_duration)
+        operational["tapo_refresh_in_progress"].add_metric([], float(snapshot.refresh_in_progress))
+        operational["tapo_scrape_refresh_timeouts_total"].add_metric([], snapshot.scrape_timeouts)
         return [
             GaugeMetricFamily(
-                "tapo_discovered_devices", "Number of discovered Tapo devices", value=self._inventory_count
+                "tapo_discovered_devices", "Number of discovered Tapo devices", value=snapshot.inventory_count
             ),
             *families.values(),
             *operational.values(),
         ]
 
+    def _invalidate_metrics(self) -> None:
+        """Advance the generation while the caller holds the metrics lock."""
+        self._metrics_generation += 1
+        self._metrics_dirty = True
+
+    def _prepare_metric_snapshot(self) -> None:
+        """Read previously unobserved SDK objects on their owning loop before rendering."""
+        for device in (self.discovered_devices or {}).values():
+            self._seed_device_snapshot(device, read_measurements=True)
+        with self._metrics_lock:
+            count = len(self.discovered_devices or {})
+            if count != self._inventory_count:
+                self._inventory_count = count
+                self._invalidate_metrics()
+
+    def _cached_metrics(self) -> list[Metric]:
+        """Render outside the cache lock without overwriting a newer published generation.
+
+        Returns
+        -------
+        list[Metric]
+            A consistent captured generation, or the newer cache when already available.
+        """
+        with self._metrics_lock:
+            if self._closed:
+                return []
+            if not self._metrics_dirty:
+                return list(self._latest_metrics)
+            generation = self._metrics_generation
+            snapshot = TapoMetricsSnapshot(
+                devices=tuple(self._device_snapshots.values()),
+                inventory_count=self._inventory_count,
+                refresh_duration=self._refresh_duration,
+                refresh_in_progress=self._refresh_in_progress,
+                scrape_timeouts=self._scrape_timeouts,
+            )
+        metrics = self._render_metrics(snapshot)
+        with self._metrics_lock:
+            if self._closed:
+                return []
+            if generation == self._metrics_generation:
+                self._latest_metrics = metrics
+                self._metrics_dirty = False
+            elif not self._metrics_dirty:
+                return list(self._latest_metrics)
+        return metrics
+
     def _build_metrics(self) -> list[Metric]:
-        """Seed unobserved devices and build one aggregate snapshot per completed pass.
+        """Seed available readings and render them on the calling thread.
 
         Returns
         -------
         list[Metric]
             Complete metric families from cached per-device readings.
         """
-        for device in (self.discovered_devices or {}).values():
-            self._seed_device_snapshot(device, read_measurements=True)
-        with self._metrics_lock:
-            if self._closed:
-                return []
-            self._inventory_count = len(self.discovered_devices or {})
-            self._latest_metrics = self._render_metrics()
-            self._metrics_dirty = False
-            return self._latest_metrics
+        self._prepare_metric_snapshot()
+        return self._cached_metrics()
 
     def _refresh_on_scrape(self) -> None:
         """Coalesce overlapping scrapes and cap their wait for device I/O."""
@@ -1386,12 +1448,12 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
                 coroutine = self.update_and_collect()
                 try:
                     self._refresh_future = asyncio.run_coroutine_threadsafe(coroutine, self._asyncio_loop)
+                    self._refresh_future.add_done_callback(lambda _future, ready=self._refresh_ready: ready.set())
                 except RuntimeError:
                     coroutine.close()
                     return
             future = self._refresh_future
             ready = self._refresh_ready
-        future.add_done_callback(lambda _future: ready.set())
         self._wait_for_refresh(future, ready, timeout)
 
     def _wait_for_refresh(self, future: Future[None], ready: threading.Event, timeout: float) -> None:
@@ -1402,7 +1464,7 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
             # in fleets whose total update time exceeds the scrape budget.
             with self._metrics_lock:
                 self._scrape_timeouts += 1
-                self._metrics_dirty = True
+                self._invalidate_metrics()
             logger.warning("Scrape refresh exceeded %s seconds; returning available metrics.", timeout)
             return
         try:
@@ -1422,12 +1484,4 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
         """
         if self._get_refresh_interval() is None:
             self._refresh_on_scrape()
-        # Copy under the lock, then release it before handing control to the caller.
-        with self._metrics_lock:
-            if self._closed:
-                return
-            if self._metrics_dirty:
-                self._latest_metrics = self._render_metrics()
-                self._metrics_dirty = False
-            metrics = list(self._latest_metrics)
-        yield from metrics  # ruff: ignore[unnecessary-assign-before-yield]
+        yield from self._cached_metrics()
