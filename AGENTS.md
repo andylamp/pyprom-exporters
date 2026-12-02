@@ -3,9 +3,9 @@
 ## Project summary and layout
 
 `pyprom-exporters` provides Prometheus exporters for IoT devices. The Tapo plug exporter
-uses `python-kasa` for asynchronous discovery and updates and `prometheus_client` for metrics.
+uses `python-kasa`. The UniFi air-quality worker polls one Protect console using `aiohttp`.
 
-- `src/pyprom_exporters/exporters/`: collector interfaces, Tapo configuration and exporter.
+- `src/pyprom_exporters/exporters/`: collector interfaces, Tapo and UniFi workers.
 - `src/pyprom_exporters/task_collector/`: concurrent coroutine factories with retry/backoff.
 - `src/pyprom_exporters/config.py`: OmegaConf-compatible application configuration.
 - `src/pyprom_exporters/prom_exporter.py`: configuration loading, CLI and runtime lifecycle.
@@ -23,9 +23,11 @@ uses `python-kasa` for asynchronous discovery and updates and `prometheus_client
 1. Merge YAML with the application schema, then apply environment and CLI overrides.
 1. Persist the effective configuration atomically unless `--no-write-config` is supplied.
    Credentials are removed before serialization to disk.
-1. Start the asyncio loop thread and retain ownership of the exporter before initializing it.
-1. Discover devices and publish initial readings before starting the HTTP endpoint.
-1. Probe on scrape by default (`refresh_interval: null`). Overlapping live scrapes share a refresh;
+1. Own enabled workers before scheduling their startup tasks on the shared asyncio loop.
+1. Serve a dedicated registry on each enabled path. Tapo discovery precedes readiness on `/metrics/tapo`.
+   UniFi schedules background polling and exposes cached values on `/metrics/unifi-air-quality`.
+   Legacy `/metrics` returns 404. A worker still initializing returns 503 while ready routes continue serving.
+1. Tapo probes on scrape by default (`refresh_interval: null`). Overlapping live scrapes share a refresh;
    healthy device results publish independently and release waiting scrapes before bounded recovery work.
    Timed-out callers read the latest available device snapshots while that refresh continues.
 1. A positive integer refresh interval enables background polling and cached scrapes.
@@ -49,7 +51,8 @@ lazy O(N). Operational timestamp metrics describe successful SDK updates, not ph
 
 ## Configuration
 
-- Exporter settings live under `exporters.tapo`; CLI overrides environment, which overrides YAML.
+- Exporter settings live under `exporters.tapo` and `exporters.unifi_air`. CLI settings override the
+  environment, which overrides YAML.
 - Credentials default to `TP_LINK_USERNAME` and `TP_LINK_PASSWORD`; configurable environment key
   names and explicit CLI/environment overrides are supported.
 - `write_non_default_config` writes only values differing from defaults.
@@ -88,4 +91,5 @@ Build changed documentation with `uv run --locked docs`.
 - `make check`: run all prek hooks.
 
 Benchmark serialization timings read a completed snapshot; they exclude live refresh waits and
-HTTP serving. Simulations characterize software overhead, not physical-device capacity.
+HTTP serving. `uv run benchmark-http` measures concurrent requests on both loopback paths.
+Simulations characterize software overhead rather than physical-device capacity.

@@ -39,3 +39,10 @@
    :members:
    :show-inheritance:
 ```
+
+## `pyprom_exporters.exporters.unifi_air`
+
+```{eval-rst}
+.. automodule:: pyprom_exporters.exporters.unifi_air
+   :members: UniFiAirOptions, UniFiAirCollector, parse_bootstrap
+```

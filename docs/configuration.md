@@ -9,7 +9,7 @@
 ## Common Fields
 
 - `log_level`: process logging level (`INFO` by default).
-- `prometheus_port`: HTTP port for `/metrics` (`8090` by default).
+- `prometheus_port`: shared HTTP port for enabled collector paths (`8090` by default).
 - `exporters.tapo.devices`: explicit device IP list.
 - `exporters.tapo.update_timeout`: maximum duration of one whole SDK update (`10.0` seconds by default).
 - `exporters.tapo.prometheus_options.refresh_interval`: update mode selector:
@@ -17,8 +17,8 @@
   - `null` (default): background polling is disabled and devices refresh during each Prometheus scrape.
 - `exporters.tapo.discovery_options.*`: discovery settings passed to `python-kasa`.
 
-At startup, the exporter logs one `INFO` message per registered collector indicating whether
-automatic polling is enabled and the configured refresh interval.
+Enable Tapo with `exporters.tapo.enabled` (default true) and UniFi with `exporters.unifi_air.enabled`
+(default false). At least one worker must be enabled. See [UniFi settings](unifi-air-quality.md).
 
 ## Polling Behavior Examples
 
@@ -74,7 +74,7 @@ Override precedence is:
   before slower failure recovery finishes. When a scrape's wait expires, it uses the latest
   available readings, including progress from the ongoing pass. A timeout never restarts the fleet
   from its first device. Shutdown cancels outstanding work.
-- Discovery publishes initial readings before the HTTP endpoint starts, including in live mode.
+- Discovery publishes initial readings before the Tapo route becomes ready, including in live mode.
 - The wait budget covers device refresh, not serialization or network transfer. Set the exporter's
   `scrape_timeout` below Prometheus's scrape timeout; for example, use a 10-second exporter wait and
   a 15-second Prometheus timeout with a 30-second scrape interval. Choose budgets from observed

@@ -45,11 +45,11 @@ if their wait exceeds `scrape_timeout` (default `10.0` seconds); the refresh con
 background to serve later scrapes. Set Prometheus's scrape timeout above that budget to leave time
 for serialization and network transfer.
 
-At startup, the exporter logs whether automatic polling is enabled or disabled for each collector.
+The runtime logs the enabled scrape paths. [Set up UniFi air monitoring](unifi-air-quality.md) to add the second worker.
 
 Scrape endpoint:
 
-- `http://localhost:8090/metrics`
+- `http://localhost:8090/metrics/tapo`
 
 ## Development Checks
 

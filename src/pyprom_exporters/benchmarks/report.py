@@ -420,6 +420,37 @@ def render_html(results: Mapping[str, object], *, metrics_filename: str = "metri
     str
         A complete UTF-8 HTML document usable without the JSON artifact.
     """
+    if "http_routes" in results:
+        table = _table(
+            "Overlapping HTTP scrapes",
+            _rows(results["http_routes"]),
+            [
+                _Column(title, (key,))
+                for title, key in (
+                    ("Mode", "scenario"),
+                    ("Devices per type", "fleet"),
+                    ("Path", "path"),
+                    ("Samples", "samples"),
+                    ("Median (ms)", "p50_ms"),
+                    ("p95 (ms)", "p95_ms"),
+                    ("Response (bytes)", "response_bytes"),
+                    ("Maximum loop lag (ms)", "max_loop_lag_ms"),
+                    ("Peak traced bytes", "peak_bytes"),
+                    ("Protect fetches", "controller_requests"),
+                    ("Bootstrap bytes", "bootstrap_bytes"),
+                    ("Tasks after cleanup", "remaining_tasks"),
+                )
+            ],
+        )
+        raw = escape(json.dumps(dict(results), indent=2))
+        return (
+            f'<!doctype html><html lang="en"><meta charset="utf-8"><title>Collector HTTP benchmark</title>'
+            f"<style>{_STYLE}</style><h1>Collector HTTP benchmark</h1><p>Overlapping loopback requests with simulated "
+            "devices and a one-second Protect poll interval. Each Protect snapshot includes 1,000 synthetic cameras. "
+            "Peak traced allocations are sampled separately from latency. Poll counts include warmup and cleanup.</p>"
+            f'{table}<p><a href="{escape(quote(metrics_filename, safe=""), quote=True)}">Metrics JSON</a></p>'
+            f"<details><summary>Measurements</summary><pre>{raw}</pre></details></html>"
+        )
     environment = _mapping(results.get("environment"))
     settings = _mapping(results.get("settings"))
     metadata = _metadata(
