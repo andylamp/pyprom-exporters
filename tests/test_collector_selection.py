@@ -59,3 +59,24 @@ def test_no_enabled_worker_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     with pytest.raises(SystemExit):
         runtime._configure_app(runtime.parse_args())
     assert path.read_text() == original
+
+
+def test_valid_cli_wins_over_malformed_shadowed_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Validate the winning port and device list after applying CLI precedence."""
+    monkeypatch.setenv("PROMETHEUS_PORT", "invalid")
+    monkeypatch.setenv("TAPO_PLUG_DEVICES", ", ")
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "prom-exporter",
+            "--config",
+            str(tmp_path / "missing.yaml"),
+            "--prometheus-port",
+            "8095",
+            "--tapo-plug-devices",
+            "192.0.2.7",
+        ],
+    )
+    app = runtime._load_effective_config(runtime.parse_args())
+    assert app.prometheus_port == 8095
+    assert app.exporters.tapo.devices == ["192.0.2.7"]
