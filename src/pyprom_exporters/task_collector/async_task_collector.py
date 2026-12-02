@@ -18,11 +18,27 @@ if TYPE_CHECKING:
 T = TypeVar("T")
 
 
-async def _checkpoint_cancellation() -> None:
-    """Deliver pending cancellation without treating handled requests as new ones."""
+def _cancel_owner(owner: asyncio.Task[object] | None, initial_cancellations: int) -> None:
+    """Propagate child cancellation once, including after historical handled requests."""
+    if owner is not None and owner.cancelling() <= initial_cancellations:
+        owner.cancel()
+
+
+async def _checkpoint_cancellation(owner: asyncio.Task[object] | None, initial_cancellations: int) -> None:
+    """Deliver pending cancellation and notify the owner before a worker exits.
+
+    Raises
+    ------
+    CancelledError
+        If the worker has a cancellation request pending delivery.
+    """
     task = asyncio.current_task()
     if task is not None and task.cancelling():
-        await asyncio.sleep(0)
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            _cancel_owner(owner, initial_cancellations)
+            raise
 
 
 # Retry controls are forwarded without changing the public keyword-only API.
@@ -282,15 +298,16 @@ async def run_tasks_with_retry(  # ruff: ignore[too-many-arguments]
             )
             # A factory can request cancellation and return without yielding.
             # Deliver it here so the handler also cancels and joins siblings.
-            await _checkpoint_cancellation()
+            await _checkpoint_cancellation(owner, initial_cancellations)
         except asyncio.CancelledError:
             # TaskGroup treats a cancelled child as normal completion. Cancel
             # the owner so independent child cancellation also joins siblings.
             # A handled cancellation from an earlier operation may still be counted.
-            if owner is not None and owner.cancelling() <= initial_cancellations:
-                owner.cancel()
+            _cancel_owner(owner, initial_cancellations)
             raise
         except Exception as exc:
+            # A pending cancellation also takes precedence over a factory error.
+            await _checkpoint_cancellation(owner, initial_cancellations)
             if return_exceptions:
                 return exc
             raise
