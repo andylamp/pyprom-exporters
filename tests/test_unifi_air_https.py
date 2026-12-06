@@ -278,3 +278,27 @@ def test_https_requires_trust_and_retains_ip_literal_session_cookies(tmp_path: P
             await runner.cleanup()
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("status", [429, 500, 503])
+def test_non_auth_http_failure_does_not_discard_a_valid_session(monkeypatch: pytest.MonkeyPatch, status: int) -> None:
+    """A retry after controller throttling or an outage should not resend account credentials."""
+    session = FakeSession([FakeResponse(200), FakeResponse(status), FakeResponse(200, payload(sensor()))])
+    monkeypatch.setattr(air, "_create_session", lambda _options: session)
+
+    async def exercise() -> None:
+        client = air.UniFiProtectClient(
+            air.UniFiAirOptions(host="controller.test"), "fixture-user", "fixture-password"
+        )
+        try:
+            with pytest.raises(air.UniFiAirError) as caught:
+                await client.fetch_bootstrap()
+            assert caught.value.reason is air.FailureReason.RESPONSE
+            body, encoding = await client.fetch_bootstrap()
+            assert air.parse_bootstrap(body, encoding)[0].sensor_id == "sensor-one"
+            assert [method for method, _url, _options in session.calls] == ["POST", "GET", "GET"]
+            session.cookie_jar.clear.assert_called_once()
+        finally:
+            await client.close()
+
+    asyncio.run(exercise())
