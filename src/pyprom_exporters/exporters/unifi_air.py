@@ -159,6 +159,25 @@ class UniFiAirSensorSnapshot:
     readings: tuple[tuple[str, float], ...]
 
 
+@dataclass(frozen=True)
+class _MetricSnapshot:
+    """One generation of state captured before rendering outside the publication lock."""
+
+    generation: int
+    host: str
+    sensors: tuple[UniFiAirSensorSnapshot, ...]
+    fresh: bool
+    last_success: float
+    duration: float
+    failures: int
+    timeouts: int
+
+    @property
+    def key(self) -> tuple[int, bool, str]:
+        """Identify both published state and a time-based freshness transition."""
+        return self.generation, self.fresh, self.host
+
+
 class FailureReason(StrEnum):
     """Bounded diagnostics that cannot include URLs, credentials, or response content."""
 
@@ -375,13 +394,13 @@ class UniFiProtectClient:
                 if response.status == HTTPStatus.OK:
                     return await self._body(response)
                 expired = response.status in {HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN}
+            if not expired:
+                raise UniFiAirError(FailureReason.RESPONSE)
             self._authenticated = False
             if response.status == HTTPStatus.FORBIDDEN and attempt:
                 raise UniFiAirError(FailureReason.PERMISSION)
             if response.status == HTTPStatus.UNAUTHORIZED and attempt:
                 raise UniFiAirError(FailureReason.AUTHENTICATION)
-            if not expired or attempt:
-                raise UniFiAirError(FailureReason.RESPONSE)
             await self._login()
         raise UniFiAirError(FailureReason.RESPONSE)
 
@@ -391,11 +410,6 @@ class UniFiProtectClient:
         self._authenticated = False
         self._username = ""
         self._password = None
-
-
-def _consume_parse_exception(task: asyncio.Task[tuple[UniFiAirSensorSnapshot, ...]]) -> None:
-    if not task.cancelled():
-        task.exception()
 
 
 def _failure_reason(error: Exception) -> FailureReason:
@@ -415,6 +429,10 @@ class UniFiAirCollector(BasePrometheusCollector):
         """Capture validated settings without environment reads, threads, or network I/O."""
         self.options = replace(options)
         self._lock = threading.Lock()
+        self._render_lock = threading.Lock()
+        self._generation = 0
+        self._rendered_key: tuple[int, bool, str] | None = None
+        self._rendered_metrics: tuple[Metric, ...] = ()
         self._cleanup_lock = asyncio.Lock()
         self._sensors: tuple[UniFiAirSensorSnapshot, ...] = ()
         self._client: UniFiProtectClient | None = None
@@ -448,11 +466,13 @@ class UniFiAirCollector(BasePrometheusCollector):
         password = os.getenv(self.options.password_env_key, "")
         if not username or not password:
             msg = "UniFi credential environment variables must both be set."
+            logger.warning("%s", msg)
             raise ValueError(msg)
         try:
             self._client = UniFiProtectClient(self.options, username, password)
         except (OSError, ValueError):
             msg = "Cannot configure the UniFi HTTPS trust store."
+            logger.warning("%s", msg)
             raise ValueError(msg) from None
         self._task = asyncio.create_task(self._poll_loop(), name="unifi-air-poll")
 
@@ -466,8 +486,15 @@ class UniFiAirCollector(BasePrometheusCollector):
             self._parse_task = asyncio.create_task(asyncio.to_thread(parse_bootstrap, body, encoding))
             # A timed-out caller cannot cancel CPU work already running in a thread.
             # Keep its task until done, rejecting additional parses in the meantime.
-            self._parse_task.add_done_callback(_consume_parse_exception)
+            self._parse_task.add_done_callback(self._parse_finished)
             return await asyncio.shield(self._parse_task)
+
+    def _parse_finished(self, task: asyncio.Task[tuple[UniFiAirSensorSnapshot, ...]]) -> None:
+        """Consume failures and release completed inputs without clearing a newer parse."""
+        if not task.cancelled():
+            task.exception()
+        if self._parse_task is task:
+            self._parse_task = None
 
     async def _refresh(self) -> None:
         started = time.monotonic()
@@ -479,6 +506,8 @@ class UniFiAirCollector(BasePrometheusCollector):
                 self._up = False
                 self._failures += 1
                 self._timeouts += timed_out
+                self._duration = time.monotonic() - started
+                self._invalidate_metrics()
             self._consecutive_failures += 1
             reason = _failure_reason(error)
             logger.warning("UniFi refresh failed: %s", reason.value)
@@ -488,10 +517,9 @@ class UniFiAirCollector(BasePrometheusCollector):
                 self._up = True
                 self._last_success = time.time()
                 self._last_success_monotonic = time.monotonic()
+                self._duration = self._last_success_monotonic - started
+                self._invalidate_metrics()
             self._consecutive_failures = 0
-        finally:
-            with self._lock:
-                self._duration = time.monotonic() - started
 
     def _poll_delay(self) -> float:
         if not self._consecutive_failures:
@@ -531,8 +559,96 @@ class UniFiAirCollector(BasePrometheusCollector):
         for name, documentation in CONTROLLER_COUNTERS:
             yield CounterMetricFamily(name, documentation, labels=["host"])
 
+    def _invalidate_metrics(self) -> None:
+        """Discard the previous render while the publication lock is held."""
+        self._generation += 1
+        self._rendered_key = None
+        # Retain at most one old render until a scrape replaces it. Releasing thousands
+        # of samples here would move O(N) deallocation onto the shared SDK loop.
+
+    def _fresh(self) -> bool:
+        """Check cache age while the publication lock is held.
+
+        Returns
+        -------
+        bool
+            Whether measurements from the last successful poll are still usable.
+        """
+        return (
+            self._up
+            and self._last_success_monotonic is not None
+            and time.monotonic() - self._last_success_monotonic
+            <= 2 * self.options.refresh_interval + self.options.request_timeout
+        )
+
+    def _render_metrics(self, snapshot: _MetricSnapshot) -> tuple[Metric, ...]:
+        """Build immutable-by-ownership families from one captured generation.
+
+        Returns
+        -------
+        tuple[Metric, ...]
+            Completed families that this collector will never modify again.
+        """
+        families = {family.name: family for family in self.describe()}
+        for sensor in snapshot.sensors:
+            families["unifi_air_sensor_info"].add_metric([snapshot.host, sensor.sensor_id, sensor.name], 1)
+            if not snapshot.fresh:
+                continue
+            labels = [snapshot.host, sensor.sensor_id]
+            if sensor.connected is not None:
+                families["unifi_air_sensor_connected"].add_metric(labels, float(sensor.connected))
+            for name, value in sensor.readings:
+                families[name].add_metric(labels, value)
+        gauges = (float(snapshot.fresh), float(len(snapshot.sensors)), snapshot.last_success, snapshot.duration)
+        for (name, _documentation), value in zip(CONTROLLER_GAUGES, gauges, strict=True):
+            families[name].add_metric([snapshot.host], value)
+        counters = (snapshot.failures, snapshot.timeouts)
+        for (name, _documentation), value in zip(CONTROLLER_COUNTERS, counters, strict=True):
+            families[name.removesuffix("_total")].add_metric([snapshot.host], value)
+        return tuple(families.values())
+
+    def _render_current(self) -> tuple[Metric, ...]:
+        """Share a cold render without holding the worker's state lock during aggregation.
+
+        Returns
+        -------
+        tuple[Metric, ...]
+            A complete snapshot with freshness evaluated at capture time. An in-flight
+            scrape may finish its older snapshot, but never stores it over newer state.
+        """
+        with self._render_lock:
+            with self._lock:
+                if self._closed:
+                    return ()
+                fresh = self._fresh()
+                key = (self._generation, fresh, self.options.host)
+                if self._rendered_key == key:
+                    return self._rendered_metrics
+                snapshot = _MetricSnapshot(
+                    self._generation,
+                    self.options.host,
+                    self._sensors,
+                    fresh,
+                    self._last_success,
+                    self._duration,
+                    self._failures,
+                    self._timeouts,
+                )
+            metrics = self._render_metrics(snapshot)
+            previous: tuple[Metric, ...] = ()
+            with self._lock:
+                if self._closed:
+                    return ()
+                if snapshot.key == (self._generation, self._fresh(), self.options.host):
+                    self._rendered_key = snapshot.key
+                    previous = self._rendered_metrics
+                    self._rendered_metrics = metrics
+            # Keep the last reference until after unlocking, on this scrape thread.
+            del previous
+            return metrics
+
     def collect(self) -> Iterable[Metric]:
-        """Expose cached values, suppressing measurements after failure or cache expiry.
+        """Reuse cached families without I/O, invalidating them on updates or cache expiry.
 
         Yields
         ------
@@ -542,30 +658,11 @@ class UniFiAirCollector(BasePrometheusCollector):
         with self._lock:
             if self._closed:
                 return
-            sensors = self._sensors
-            fresh = (
-                self._up
-                and self._last_success_monotonic is not None
-                and time.monotonic() - self._last_success_monotonic
-                <= 2 * self.options.refresh_interval + self.options.request_timeout
-            )
-            gauges = (float(fresh), float(len(sensors)), self._last_success, self._duration)
-            counters = (self._failures, self._timeouts)
-        families = {family.name: family for family in self.describe()}
-        for sensor in sensors:
-            families["unifi_air_sensor_info"].add_metric([self.options.host, sensor.sensor_id, sensor.name], 1)
-            if not fresh:
-                continue
-            labels = [self.options.host, sensor.sensor_id]
-            if sensor.connected is not None:
-                families["unifi_air_sensor_connected"].add_metric(labels, float(sensor.connected))
-            for name, value in sensor.readings:
-                families[name].add_metric(labels, value)
-        for (name, _documentation), value in zip(CONTROLLER_GAUGES, gauges, strict=True):
-            families[name].add_metric([self.options.host], value)
-        for (name, _documentation), value in zip(CONTROLLER_COUNTERS, counters, strict=True):
-            families[name.removesuffix("_total")].add_metric([self.options.host], value)
-        yield from families.values()
+            key = (self._generation, self._fresh(), self.options.host)
+            metrics = self._rendered_metrics if self._rendered_key == key else None
+        if metrics is None:
+            metrics = self._render_current()
+        yield from metrics
 
     async def _finish_parse(self) -> None:
         task = self._parse_task
@@ -585,9 +682,12 @@ class UniFiAirCollector(BasePrometheusCollector):
         CancelledError
             If the caller is cancelled while joining polling cleanup.
         """
+        caller = asyncio.current_task()
+        if caller is not None and caller.cancelling():
+            # Deliver a pending cancellation before interpreting historical cancellation counts.
+            await asyncio.sleep(0)
         async with self._cleanup_lock:
             self._closed = True
-            caller = asyncio.current_task()
             initial_cancellations = caller.cancelling() if caller is not None else 0
             try:
                 if self._task is not None:
@@ -606,3 +706,7 @@ class UniFiAirCollector(BasePrometheusCollector):
                 with self._lock:
                     self._sensors = ()
                     self._up = False
+                    self._invalidate_metrics()
+                    previous = self._rendered_metrics
+                    self._rendered_metrics = ()
+                del previous

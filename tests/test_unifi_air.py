@@ -10,15 +10,21 @@ import gzip
 import json
 import logging
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError, replace
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
 
 import aiohttp
 import pytest
 from prometheus_client import CollectorRegistry, generate_latest
+from prometheus_client.metrics_core import GaugeMetricFamily
 
 from pyprom_exporters.exporters import unifi_air as air
+
+if TYPE_CHECKING:
+    from prometheus_client.metrics_core import Metric
 
 
 def payload(*sensors: dict[str, object]) -> bytes:
@@ -401,5 +407,214 @@ def test_concurrent_cleanup_waits_for_the_same_session_close(monkeypatch: pytest
         release.set()
         await asyncio.gather(first, second)
         client.close.assert_awaited_once()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("pending", [True, False])
+def test_cleanup_distinguishes_pending_and_delivered_cancellation(
+    monkeypatch: pytest.MonkeyPatch, *, pending: bool
+) -> None:
+    """An undelivered cancellation propagates; a previously handled one still permits cleanup."""
+    collector = air.UniFiAirCollector(air.UniFiAirOptions())
+    client = fake_client(collector, monkeypatch, payload())
+    entered = asyncio.Event()
+
+    async def polling() -> None:
+        entered.set()
+        await asyncio.Future()
+
+    async def exercise() -> None:
+        collector._task = asyncio.create_task(polling())
+        await entered.wait()
+        owner = asyncio.current_task()
+        assert owner is not None
+        initial_cancellations = owner.cancelling()
+        owner.cancel()
+        if not pending:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.sleep(0)
+        try:
+            if pending:
+                with pytest.raises(asyncio.CancelledError):
+                    await collector.cleanup()
+                assert not collector._task.done()
+                client.close.assert_not_awaited()
+            else:
+                await collector.cleanup()
+                client.close.assert_awaited_once()
+        finally:
+            while owner.cancelling() > initial_cancellations:
+                owner.uncancel()
+            await collector.cleanup()
+        client.close.assert_awaited_once()
+
+    asyncio.run(exercise())
+
+
+def test_overlapping_cached_scrapes_share_one_render(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Concurrent consumers reuse sample objects while each completed update invalidates them."""
+    collector = air.UniFiAirCollector(air.UniFiAirOptions(enabled=True, host="controller.test"))
+    client = fake_client(collector, monkeypatch, payload(sensor()))
+    describe = Mock(wraps=collector.describe)
+    monkeypatch.setattr(collector, "describe", describe)
+
+    def collect_together() -> tuple[Metric, ...]:
+        barrier.wait(timeout=5)
+        return tuple(collector.collect())
+
+    async def exercise() -> None:
+        try:
+            await collector._refresh()
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                readers = [pool.submit(collect_together) for _ in range(4)]
+                previous = [reader.result(timeout=5) for reader in readers]
+            describe.assert_called_once()
+            assert values(collector, "unifi_air_co2_ppm") == [650]
+            describe.assert_called_once()
+            client.fetch_bootstrap.return_value = (payload(sensor("replacement", value=900)), "identity")
+            await collector._refresh()
+            assert values(collector, "unifi_air_co2_ppm") == [900]
+            assert describe.call_count == 2
+            assert all(
+                sample.labels["sensor_id"] == "replacement"
+                for family in collector.collect()
+                for sample in family.samples
+                if sample.name == "unifi_air_co2_ppm"
+            )
+            assert all(
+                sample.value == 650
+                for metrics in previous
+                for family in metrics
+                for sample in family.samples
+                if sample.name == "unifi_air_co2_ppm"
+            )
+        finally:
+            await collector.cleanup()
+        assert collector._rendered_metrics == ()
+
+    barrier = threading.Barrier(4)
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("refresh_failure", [False, True])
+def test_refresh_publication_does_not_wait_for_a_superseded_render(
+    monkeypatch: pytest.MonkeyPatch, *, refresh_failure: bool
+) -> None:
+    """A cold scrape cannot block polling or replace a newer cache generation when it finishes."""
+    collector = air.UniFiAirCollector(air.UniFiAirOptions(enabled=True, host="controller.test"))
+    client = fake_client(collector, monkeypatch, payload(sensor()))
+    entered, release = threading.Event(), threading.Event()
+    render = collector._render_metrics
+
+    def blocked_render(snapshot: air._MetricSnapshot) -> tuple[Metric, ...]:
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(timeout=5)
+        return render(snapshot)
+
+    monkeypatch.setattr(collector, "_render_metrics", blocked_render)
+
+    async def exercise() -> None:
+        pending = None
+        try:
+            await collector._refresh()
+            pending = asyncio.create_task(asyncio.to_thread(lambda: tuple(collector.collect())))
+            assert await asyncio.to_thread(entered.wait, 5)
+            if refresh_failure:
+                client.fetch_bootstrap.side_effect = OSError("unavailable")
+            else:
+                client.fetch_bootstrap.return_value = (payload(sensor(value=900)), "identity")
+            await asyncio.wait_for(collector._refresh(), timeout=2)
+            release.set()
+            previous = await pending
+            assert [
+                sample.value for family in previous for sample in family.samples if sample.name == "unifi_air_co2_ppm"
+            ] == [650]
+            assert values(collector, "unifi_air_co2_ppm") == ([] if refresh_failure else [900])
+            assert values(collector, "unifi_air_controller_up") == ([0] if refresh_failure else [1])
+        finally:
+            release.set()
+            if pending is not None:
+                await pending
+            await collector.cleanup()
+
+    asyncio.run(exercise())
+
+
+def test_completed_parse_is_not_retained_through_later_transport_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Failed parser traceback frames must not keep the previous bootstrap body alive."""
+    collector = air.UniFiAirCollector(air.UniFiAirOptions(enabled=True, host="controller.test"))
+    client = fake_client(collector, monkeypatch, b'{"sensors":[')
+
+    async def exercise() -> None:
+        try:
+            await collector._refresh()
+            assert collector._parse_task is None
+            client.fetch_bootstrap.side_effect = OSError("unavailable")
+            await collector._refresh()
+            assert collector._parse_task is None
+            assert values(collector, "unifi_air_refresh_failures_total") == [2]
+        finally:
+            await collector.cleanup()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("missing_credentials", [True, False])
+def test_startup_logs_only_fixed_actionable_configuration_reasons(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, *, missing_credentials: bool
+) -> None:
+    """Type-only worker errors still have a safe diagnostic distinguishing credentials and TLS."""
+    monkeypatch.delenv("UNIFI_PROTECT_USERNAME", raising=False)
+    monkeypatch.delenv("UNIFI_PROTECT_PASSWORD", raising=False)
+    collector = air.UniFiAirCollector(air.UniFiAirOptions(enabled=True, host="controller.test"))
+    factory = Mock(side_effect=OSError("fixture-sensitive-error-detail"))
+    monkeypatch.setattr(air, "UniFiProtectClient", factory)
+    expected = "credential environment variables"
+    if not missing_credentials:
+        monkeypatch.setenv("UNIFI_PROTECT_USERNAME", "fixture-user")
+        monkeypatch.setenv("UNIFI_PROTECT_PASSWORD", "fixture-sensitive-password")
+        expected = "HTTPS trust store"
+
+    async def exercise() -> None:
+        with pytest.raises(ValueError, match=expected):
+            await collector.start()
+        await collector.cleanup()
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(exercise())
+    assert expected in caplog.text
+    assert "fixture-sensitive" not in caplog.text
+
+
+def test_refresh_defers_cached_sample_disposal_to_the_scrape_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Replacing a large render must not deallocate it under the SDK publication lock."""
+    collector = air.UniFiAirCollector(air.UniFiAirOptions(enabled=True, host="controller.test"))
+    fake_client(collector, monkeypatch, payload(sensor()))
+    loop_thread = threading.get_ident()
+    disposed: list[tuple[int, bool]] = []
+    state_lock = collector._lock
+
+    class TrackedMetric(GaugeMetricFamily):
+        """Record where the final render reference is released."""
+
+        def __del__(self) -> None:
+            """Capture thread and lock ownership without retaining the collector."""
+            disposed.append((threading.get_ident(), state_lock.locked()))
+
+    async def exercise() -> None:
+        try:
+            await collector._refresh()
+            collector._rendered_metrics = (TrackedMetric("old_render", "fixture"),)
+            await collector._refresh()
+            assert not disposed
+            await asyncio.to_thread(lambda: tuple(collector.collect()))
+            assert len(disposed) == 1
+            thread, locked = disposed[0]
+            assert thread != loop_thread
+            assert not locked
+        finally:
+            await collector.cleanup()
 
     asyncio.run(exercise())
