@@ -83,7 +83,8 @@ async def start_workers(workers: list[CollectorWorker]) -> bool:
     """
     pending: set[asyncio.Task[None]] = set()
     for worker in workers:
-        worker.task = asyncio.create_task(worker.start(), name=worker.path)
+        if worker.task is None:
+            worker.task = asyncio.create_task(worker.start(), name=worker.path)
         pending.add(worker.task)
     while pending:
         _, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)

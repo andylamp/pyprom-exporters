@@ -607,8 +607,8 @@ def main() -> None:
     # Every startup step belongs to the same cleanup scope, including partial initialization.
     try:  # ruff: ignore[too-many-statements-in-try-clause]
         graceful_exit_handler(termination_sig)
-        loop_thread.start()
         exporter_list = _make_workers(exporter_loop, app_config.exporters)
+        loop_thread.start()
         startup = asyncio.run_coroutine_threadsafe(start_workers(exporter_list), exporter_loop)
         if _wait_for_startup(startup, termination_sig) is None or termination_sig.is_set():
             return

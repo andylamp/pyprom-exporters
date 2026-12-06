@@ -228,3 +228,16 @@ def test_cleanup_error_identifies_worker_without_logging_sensitive_details(caplo
     assert UNIFI in caplog.text
     assert "OSError" in caplog.text
     assert "private fixture detail" not in caplog.text
+
+
+def test_concurrent_start_callers_share_owned_initializer() -> None:
+    """Multiple observers of startup cannot replace or leak the worker's startup task."""
+
+    async def exercise() -> None:
+        init = AsyncMock()
+        worker = CollectorWorker(TAPO, AsyncMock(spec=BasePrometheusCollector), init)
+        assert all(await asyncio.gather(start_workers([worker]), start_workers([worker])))
+        init.assert_awaited_once()
+        await worker.cleanup()
+
+    asyncio.run(exercise())
