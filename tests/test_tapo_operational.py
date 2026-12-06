@@ -221,7 +221,7 @@ def test_healthy_scrapes_finish_while_recovery_remains_blocked(
     monkeypatch.setattr(tapo_module.Discover, "discover_single", hang)
     with running_loop() as loop:
         exporter = make_exporter(loop, [blocked, healthy] if blocked_stage == "failed" else [healthy])
-        exporter._failed_devices.add(blocked.host)
+        exporter._failed_retry_hosts[blocked.host] = 0.0
         if blocked_stage == "discovery":
             exporter._pending_hosts[blocked.host] = 0
         try:
@@ -458,7 +458,7 @@ def test_failed_devices_retry_one_fair_wave_with_cooldowns(monkeypatch: pytest.M
         for device in failed:
             monkeypatch.setattr(device, "update", AsyncMock(side_effect=OSError("Simulated outage")))
         exporter = make_exporter(asyncio.get_running_loop(), [*failed, healthy])
-        exporter._failed_devices = {device.host for device in failed}
+        exporter._failed_retry_hosts = dict.fromkeys((device.host for device in failed), 0.0)
         try:
             for expected_failures in (2, 4, 6, 8, 9):
                 await exporter.update_and_collect()
