@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock
 import pytest
 from prometheus_client.metrics_core import GaugeMetricFamily
 
+from pyprom_exporters import prom_exporter
 from pyprom_exporters.exporters.base import BasePrometheusCollector
 from pyprom_exporters.metrics_http import register_exporters
 from pyprom_exporters.worker import CollectorWorker, start_workers
@@ -132,3 +133,98 @@ def test_workers_start_independently_and_join_pending_initialization() -> None:
         assert not fast.ready.is_set()
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("fail_first", [False, True])
+def test_failed_initializer_does_not_prevent_healthy_worker_startup(*, fail_first: bool) -> None:
+    """Serve a healthy backend after its peer fails, including failures in the same loop turn."""
+
+    async def exercise() -> None:
+        sample = Sample("example", threading.Event(), threading.Event())
+        attempted = asyncio.Event()
+
+        def fail() -> None:
+            attempted.set()
+            message = "bad setting"
+            raise ValueError(message)
+
+        partial = AsyncMock(spec=BasePrometheusCollector)
+        failed = CollectorWorker(UNIFI, partial, AsyncMock(side_effect=fail))
+        gate = asyncio.Event()
+
+        async def initialize() -> None:
+            if fail_first:
+                await gate.wait()
+
+        good = CollectorWorker(TAPO, sample, initialize)
+        startup = asyncio.create_task(start_workers([failed, good]))
+        if fail_first:
+            await attempted.wait()
+            assert failed.task is not None
+            await asyncio.gather(failed.task, return_exceptions=True)
+            gate.set()
+        assert await asyncio.wait_for(startup, 2)
+        assert good.ready.is_set()
+        assert not failed.ready.is_set()
+        partial.cleanup.assert_awaited_once()
+        await asyncio.gather(good.cleanup(), failed.cleanup())
+
+    asyncio.run(exercise())
+
+
+def test_all_initializers_failed() -> None:
+    """An installation without a working backend must exit with an actionable startup failure."""
+    bad = CollectorWorker(
+        UNIFI, Sample("example", threading.Event(), threading.Event()), AsyncMock(side_effect=ValueError)
+    )
+    with pytest.raises(RuntimeError, match="No configured collector could start"):
+        asyncio.run(start_workers([bad]))
+
+
+def test_worker_cannot_shadow_process_metric() -> None:
+    """Detect a conflicting family name using only the worker's side-effect-free descriptor."""
+    entered = threading.Event()
+    sample = Sample("python_info", entered, threading.Event())
+    worker = CollectorWorker(TAPO, sample, AsyncMock())
+    with pytest.raises(ValueError, match="python_info"):
+        register_exporters(0, [worker], address="127.0.0.1")
+    assert not entered.is_set()
+
+
+def test_cancelling_worker_join_still_closes_collector() -> None:
+    """Cancel shutdown while initialization unwinds and verify the collector is still closed."""
+
+    async def exercise() -> None:
+        started, joining, blocked = (asyncio.Event() for _ in range(3))
+
+        async def initialize() -> None:
+            started.set()
+            try:
+                await blocked.wait()
+            finally:
+                joining.set()
+                await blocked.wait()
+
+        collector = AsyncMock(spec=BasePrometheusCollector)
+        worker = CollectorWorker(TAPO, collector, initialize)
+        worker.task = asyncio.create_task(worker.start())
+        await started.wait()
+        cleanup = asyncio.create_task(worker.cleanup())
+        await joining.wait()
+        cleanup.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cleanup
+        collector.cleanup.assert_awaited_once()
+        assert not worker.ready.is_set()
+
+    asyncio.run(exercise())
+
+
+def test_cleanup_error_identifies_worker_without_logging_sensitive_details(caplog: pytest.LogCaptureFixture) -> None:
+    """Controller errors may contain private data and must be safe at the runtime boundary."""
+    collector = AsyncMock(spec=BasePrometheusCollector)
+    collector.cleanup.side_effect = OSError("private fixture detail")
+    asyncio.run(prom_exporter._cleanup_collectors([CollectorWorker(UNIFI, collector, AsyncMock())]))
+    assert UNIFI in caplog.text
+    assert "OSError" in caplog.text
+    assert "private fixture detail" not in caplog.text

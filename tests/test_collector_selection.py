@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import secrets
 from typing import TYPE_CHECKING
 
@@ -80,3 +81,23 @@ def test_valid_cli_wins_over_malformed_shadowed_environment(tmp_path: Path, monk
     app = runtime._load_effective_config(runtime.parse_args())
     assert app.prometheus_port == 8095
     assert app.exporters.tapo.devices == ["192.0.2.7"]
+
+
+def test_disabled_tapo_with_null_discovery_skips_secret_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Inactive Tapo options with an explicit null must never request plug credentials."""
+    getenv = os.getenv
+
+    def checked_getenv(name: str, default: str | None = None) -> str | None:
+        assert name not in {"TP_LINK_USERNAME", "TP_LINK_PASSWORD"}
+        return getenv(name, default)
+
+    path = tmp_path / "air.yaml"
+    path.write_text(
+        "exporters:\n  tapo:\n    enabled: false\n    discovery_options: null\n"
+        "  unifi_air:\n    enabled: true\n    host: protect.example\n"
+    )
+    monkeypatch.setattr(os, "getenv", checked_getenv)
+    config, _, _ = runtime.load_app_config(str(path))
+    assert config.exporters.unifi_air.enabled

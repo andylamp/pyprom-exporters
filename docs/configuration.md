@@ -20,6 +20,11 @@
 Enable Tapo with `exporters.tapo.enabled` (default true) and UniFi with `exporters.unifi_air.enabled`
 (default false). At least one worker must be enabled. See [UniFi settings](unifi-air-quality.md).
 
+Each enabled collector has its own startup result. If one fails to initialize, its path returns HTTP 503 while a
+ready peer continues serving. Check the log for the affected path and correct the reported configuration or connection
+problem. If all workers fail initialization, the exporter exits. A Protect poll failure after startup is reported by
+`unifi_air_controller_up` on its available HTTP route.
+
 ## Polling Behavior Examples
 
 Set the option internally (Python dataclass value):

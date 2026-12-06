@@ -31,7 +31,7 @@ class CollectorWorker:
     task: asyncio.Task[None] | None = field(default=None, init=False)
 
     async def start(self) -> None:
-        """Become ready after initialization, backing off on recoverable startup failures."""
+        """Mark this route ready on success and release partially initialized resources on failure."""
         delay = 1
         while True:
             try:
@@ -40,17 +40,32 @@ class CollectorWorker:
                 logger.warning("%s startup failed (%s), retrying in %ss", self.path, type(error).__name__, delay)
                 await asyncio.sleep(delay)
                 delay = min(60, 2 * delay)
+            except Exception as error:  # ruff: ignore[blind-except] - One backend must not abort healthy peers.
+                logger.error("Worker %s failed to start (%s)", self.path, type(error).__name__)  # ruff: ignore[error-instead-of-exception] - SDK errors can include credentials.
+                break
             else:
                 self.ready.set()
                 return
+        await self._close_collector()
+
+    async def _close_collector(self) -> None:
+        """Isolate a backend cleanup error and keep SDK exception data out of the logs."""
+        try:
+            await self.collector.cleanup()
+        except Exception as error:  # ruff: ignore[blind-except] - Continue shutting down other workers.
+            logger.error("Failed to clean up %s (%s)", self.path, type(error).__name__)  # ruff: ignore[error-instead-of-exception] - Redact SDK details.
 
     async def cleanup(self) -> None:
         """Join in-flight initialization before closing partially acquired sessions."""
-        if self.task is not None:
-            self.task.cancel()
-            await asyncio.gather(self.task, return_exceptions=True)
         self.ready.clear()
-        await self.collector.cleanup()
+        try:
+            if self.task is not None:
+                self.task.cancel()
+                await asyncio.gather(self.task, return_exceptions=True)
+        finally:
+            # Cancellation while joining initialization must still close its resources.
+            self.ready.clear()
+            await self._close_collector()
 
 
 async def start_workers(workers: list[CollectorWorker]) -> bool:
@@ -60,18 +75,19 @@ async def start_workers(workers: list[CollectorWorker]) -> bool:
     -------
     bool
         True once the first worker is ready. The other workers continue initializing.
+
+    Raises
+    ------
+    RuntimeError
+        If every worker failed to initialize. Individual failures are logged by path.
     """
+    pending: set[asyncio.Task[None]] = set()
     for worker in workers:
         worker.task = asyncio.create_task(worker.start(), name=worker.path)
-        worker.task.add_done_callback(_report_startup_failure)
-    tasks = [worker.task for worker in workers if worker.task is not None]
-    done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-    for task in done:
-        task.result()
-    return True
-
-
-def _report_startup_failure(task: asyncio.Task[None]) -> None:
-    """Report failed initialization without logging controller responses or secrets."""
-    if not task.cancelled() and (failure := task.exception()) is not None:
-        logger.error("Worker %s failed to start (%s)", task.get_name(), type(failure).__name__)
+        pending.add(worker.task)
+    while pending:
+        _, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        if any(worker.ready.is_set() for worker in workers):
+            return True
+    message = "No configured collector could start"
+    raise RuntimeError(message)

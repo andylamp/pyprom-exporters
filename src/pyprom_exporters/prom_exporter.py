@@ -31,7 +31,7 @@ from pyprom_exporters.exporters.tapo import (
     TapoPowerPlugPrometheusExporter,
 )
 from pyprom_exporters.exporters.unifi_air import UniFiAirCollector
-from pyprom_exporters.metrics_http import register_exporters
+from pyprom_exporters.metrics_http import TAPO_PATH, UNIFI_AIR_PATH, register_exporters
 from pyprom_exporters.worker import CollectorWorker, start_workers
 
 if TYPE_CHECKING:
@@ -163,9 +163,12 @@ def load_app_config(config_path: str) -> tuple[PromExporterConfig, DictConfig | 
         configured = OmegaConf.select(config_from_file, path)
         if isinstance(configured, DictConfig) and not configured:
             OmegaConf.update(cfg, path, {}, merge=False)
-    if not cfg.exporters.tapo.enabled and cfg.exporters.tapo.discovery_options is not None:
-        # Disabled backends never need to resolve their environment credentials.
-        cfg.exporters.tapo.discovery_options.credentials = Credentials()
+    if not cfg.exporters.tapo.enabled:
+        # Even explicit null expands to default discovery options during dataclass construction.
+        if cfg.exporters.tapo.discovery_options is None:
+            cfg.exporters.tapo.discovery_options = TapoDiscoveryOptions(credentials=Credentials())
+        else:
+            cfg.exporters.tapo.discovery_options.credentials = Credentials()
     app_config = cast("PromExporterConfig", OmegaConf.to_object(cfg))
     return app_config, cfg, config_exists
 
@@ -278,9 +281,6 @@ def _diff_config_values(current: object, defaults: object) -> object:
                 diff[key] = value
         return diff or _UNCHANGED
 
-    if isinstance(current, list) and isinstance(defaults, list):
-        return current if current != defaults else _UNCHANGED
-
     return current if current != defaults else _UNCHANGED
 
 
@@ -366,7 +366,7 @@ async def _cleanup_collectors(collectors: list[CollectorWorker]) -> None:
     results = await asyncio.gather(*(collector.cleanup() for collector in collectors), return_exceptions=True)
     for collector, result in zip(collectors, results, strict=True):
         if isinstance(result, BaseException):
-            logger.error("Failed to clean up %s: %s", type(collector).__name__, result)
+            logger.error("Failed to clean up %s (%s)", collector.path, type(result).__name__)
 
 
 def cleanup_func(
@@ -574,10 +574,10 @@ def _make_workers(loop: asyncio.AbstractEventLoop, options: ExportersConfig) -> 
         tapo = _create_tapo_exporter(loop, options.tapo)
         # During mixed startup the ready Protect worker can serve while Tapo discovery retries.
         retry_on = (OSError, KasaException) if options.unifi_air.enabled else ()
-        workers.append(CollectorWorker("/metrics/tapo", tapo, partial(_initialize_tapo_exporter, tapo), retry_on))
+        workers.append(CollectorWorker(TAPO_PATH, tapo, partial(_initialize_tapo_exporter, tapo), retry_on))
     if options.unifi_air.enabled:
         air = UniFiAirCollector(options.unifi_air)
-        workers.append(CollectorWorker("/metrics/unifi-air-quality", air, air.start))
+        workers.append(CollectorWorker(UNIFI_AIR_PATH, air, air.start))
     return workers
 
 
