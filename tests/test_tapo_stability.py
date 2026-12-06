@@ -611,13 +611,13 @@ def test_cleanup_releases_device_metrics_and_recovery_state(monkeypatch: pytest.
         await exporter.update_and_collect()
         assert list(exporter.collect())
         assert exporter._last_successful_updates
-        assert exporter._failed_devices == {unauthorized.host, unavailable.host}
+        assert set(exporter._failed_retry_hosts) == {unauthorized.host, unavailable.host}
         assert exporter._pending_hosts
         await exporter.cleanup()
         assert not list(exporter.collect())
         assert not exporter.discovered_devices
         assert not exporter._last_successful_updates
-        assert not exporter._failed_devices
+        assert not exporter._failed_retry_hosts
         assert not exporter._pending_hosts
         assert exporter._refresh_future is None
         await exporter.cleanup()

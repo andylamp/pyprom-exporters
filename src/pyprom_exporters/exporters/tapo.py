@@ -62,6 +62,24 @@ OPERATIONAL_METRIC_NAMES.update(
 )
 
 
+def _label_value(value: object) -> str:
+    """Preserve valid Unicode labels while replacing values that cannot be encoded.
+
+    Returns
+    -------
+    str
+        A UTF-8-safe label, using the existing unknown placeholder for unavailable values.
+    """
+    label = str(value or "unknown")
+    if label.isascii():
+        return label
+    try:
+        label.encode("utf-8")
+    except UnicodeEncodeError:
+        return "unknown"
+    return label
+
+
 @dataclass
 class TapoPrometheusOptions(BasePrometheusOptions):
     """Options for the Tapo Prometheus exporter."""
@@ -496,7 +514,6 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
         self.discovered_devices: DeviceDict | None = None
         self._asyncio_loop = asyncio_loop
         self.callbacks = callbacks or TapoCallbacks()
-        self._failed_devices: set[str] = set()
         self._failed_retry_hosts: dict[str, float] = {}
         self._last_successful_updates: dict[str, float] = {}
         self._pending_hosts: dict[str, float] = {}
@@ -513,6 +530,7 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
         self._latest_metrics: list[Metric] = []
         self._device_snapshots: dict[str, TapoDeviceSnapshot] = {}
         self._health_hosts: dict[str, str] = {}
+        self._health_aliases: dict[str, set[str]] = {}
         self._metrics_generation = 0
         self._metrics_dirty = True
         self._inventory_count = 0
@@ -563,7 +581,6 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
             self.discovered_devices = {}
             self._discovery_hosts.clear()
             self._last_successful_updates.clear()
-            self._failed_devices.clear()
             self._failed_retry_hosts.clear()
             self._pending_hosts = dict.fromkeys(sorted(set(self.options.devices)), 0.0)
             options = self.options.discovery_options
@@ -824,8 +841,8 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
             known_ids = {id(device) for device in devices}
             for device in devices:
                 self._seed_device_snapshot(device)
-            healthy = [device for device in devices if device.host not in self._failed_devices]
-            failed = [device for device in devices if device.host in self._failed_devices]
+            healthy = [device for device in devices if device.host not in self._failed_retry_hosts]
+            failed = [device for device in devices if device.host in self._failed_retry_hosts]
             await self._update_batch(healthy)
             if healthy:
                 # Scrapes may use fresh healthy readings while failed peers recover.
@@ -847,8 +864,6 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
     async def _retry_failed_devices(self, devices: list[Device]) -> None:
         """Retry one fair wave of failed sessions without delaying later healthy passes."""
         by_host = {device.host: device for device in devices}
-        for host in by_host:
-            self._failed_retry_hosts.setdefault(host, 0.0)
         now = time.monotonic()
         eligible = list(
             islice(
@@ -863,16 +878,31 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
         await self._update_batch(eligible)
 
     async def _update_batch(self, devices: list[Device]) -> None:
-        """Run one bounded attempt per device; Kasa owns retries inside that attempt."""
+        """Finish independent device work before surfacing unexpected publication failures.
+
+        Raises
+        ------
+        ExceptionGroup
+            If a device operation fails outside the expected SDK failure handling.
+        """
         if not devices:
             return
         refresh_interval = self._get_refresh_interval()
-        await run_tasks_with_retry(
+        results = await run_tasks_with_retry(
             (lambda device=device: self._update_device(device, refresh_interval) for device in devices),
             concurrency=self.options.max_concurrent_devices,
             attempts=1,
             return_exceptions=True,
         )
+        failures = [result for result in results if isinstance(result, Exception)]
+        # Worker traceback frames can retain the shared result list; release its entries.
+        results.clear()
+        if failures:
+            message = "Unexpected failures while updating Tapo devices"
+            try:
+                raise ExceptionGroup(message, failures)
+            finally:
+                failures.clear()
 
     async def update(self) -> None:
         """Update devices without overlapping other I/O on their sessions."""
@@ -967,7 +997,6 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
                 await device.update()
         except Exception as exc:  # ruff: ignore[blind-except]
             timed_out = isinstance(exc, (TimeoutError, KasaTimeoutError))
-            self._failed_devices.add(device.host)
             self._failed_retry_hosts.pop(device.host, None)
             self._failed_retry_hosts[device.host] = time.monotonic() + REDISCOVERY_INTERVAL
             self._record_device_snapshot(device, started, success=False, timed_out=timed_out)
@@ -977,7 +1006,6 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
                 await self._retire_device(device)
             return TapoDeviceUpdateResult(host=device.host, auth_failed=True)
         self._last_successful_updates[device.host] = time.monotonic()
-        self._failed_devices.discard(device.host)
         self._failed_retry_hosts.pop(device.host, None)
         self._record_device_snapshot(device, started, success=True)
         return TapoDeviceUpdateResult(host=device.host, auth_failed=False)
@@ -990,7 +1018,6 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
         if self.discovered_devices is not None:
             self.discovered_devices.pop(device.host, None)
         self._last_successful_updates.pop(device.host, None)
-        self._failed_devices.discard(device.host)
         self._failed_retry_hosts.pop(device.host, None)
         self._pending_hosts.pop(host, None)
         self._pending_hosts[host] = time.monotonic() + REDISCOVERY_INTERVAL
@@ -1129,11 +1156,11 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
                     self._latest_metrics = []
                     self._device_snapshots.clear()
                     self._health_hosts.clear()
+                    self._health_aliases.clear()
                     self._metrics_generation += 1
                     self._metrics_dirty = False
             self.discovered_devices = {}
             self._last_successful_updates.clear()
-            self._failed_devices.clear()
             self._failed_retry_hosts.clear()
             self._pending_hosts.clear()
             self._discovery_hosts.clear()
@@ -1187,8 +1214,10 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
 
     def _seed_missing_host(self, host: str) -> None:
         with self._metrics_lock:
-            key = self._health_hosts.setdefault(host, host)
-            self._device_snapshots.setdefault(key, TapoDeviceSnapshot(host=key))
+            key = self._health_hosts.get(host, host)
+            self._bind_health_target(host, key)
+            if key not in self._device_snapshots:
+                self._device_snapshots[key] = TapoDeviceSnapshot(host=key)
             self._invalidate_metrics()
 
     def _prune_diagnostic_history(self) -> None:
@@ -1200,7 +1229,8 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
             *self._retired_devices,
         }
         with self._metrics_lock:
-            self._health_hosts = {target: host for target, host in self._health_hosts.items() if target in targets}
+            for target in self._health_hosts.keys() - targets:
+                self._unbind_health_target(target)
             retained_hosts = {
                 *(device.host for device in (self.discovered_devices or {}).values()),
                 *(self._health_hosts.get(target, target) for target in self._pending_hosts),
@@ -1231,8 +1261,7 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
             if same_device and previous is not None:
                 if previous_host != device.host:
                     self._device_snapshots.pop(previous_host, None)
-                    if previous.last_success_timestamp_seconds or previous.update_failures_total:
-                        self._move_health_aliases(previous_host, device.host)
+                    self._move_health_aliases(previous_host, device.host)
                 if current is None or (
                     previous.update_failures_total > current.update_failures_total
                     or previous.last_success_timestamp_seconds > current.last_success_timestamp_seconds
@@ -1252,16 +1281,37 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
                     )
             if current is None or (current.identity and identity and current.identity != identity):
                 current = TapoDeviceSnapshot(host=device.host, alias=alias, identity=identity)
-            self._health_hosts[target] = device.host
+            self._bind_health_target(target, device.host)
             self._device_snapshots[device.host] = current
             self._inventory_count = len(self.discovered_devices or {})
             self._invalidate_metrics()
 
+    def _unbind_health_target(self, target: str) -> None:
+        """Remove one forward/reverse alias binding while holding the metrics lock."""
+        previous_host = self._health_hosts.pop(target)
+        aliases = self._health_aliases[previous_host]
+        aliases.remove(target)
+        if not aliases:
+            self._health_aliases.pop(previous_host)
+
+    def _bind_health_target(self, target: str, host: str) -> None:
+        """Maintain the alias index without rescanning unrelated device targets."""
+        previous_host = self._health_hosts.get(target)
+        if previous_host == host:
+            return
+        if previous_host is not None:
+            self._unbind_health_target(target)
+        self._health_hosts[target] = host
+        self._health_aliases.setdefault(host, set()).add(target)
+
     def _move_health_aliases(self, previous_host: str, host: str) -> None:
-        """Keep existing aliases attached to their shared diagnostic history."""
-        for target, recorded_host in self._health_hosts.items():
-            if recorded_host == previous_host:
-                self._health_hosts[target] = host
+        """Move only the aliases sharing a device's diagnostic history."""
+        aliases = self._health_aliases.pop(previous_host, set())
+        if not aliases:
+            return
+        self._health_aliases.setdefault(host, set()).update(aliases)
+        for target in aliases:
+            self._health_hosts[target] = host
 
     def _seed_device_snapshot(self, device: Device, *, read_measurements: bool = False) -> None:
         previous = self._device_snapshots.get(device.host)
@@ -1292,7 +1342,9 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
         with self._metrics_lock:
             if self._closed:
                 return
-            previous = self._device_snapshots.get(device.host, TapoDeviceSnapshot(host=device.host))
+            previous = self._device_snapshots.get(device.host)
+            if previous is None:
+                previous = TapoDeviceSnapshot(host=device.host)
             self._device_snapshots[device.host] = replace(
                 previous,
                 alias=alias if alias != "unknown" else previous.alias,
@@ -1353,12 +1405,11 @@ class TapoPowerPlugPrometheusExporter(BasePrometheusCollector):
             if (dump := device.dump) is not None:
                 for metric_type, definition in definitions.items():
                     if (value := getattr(dump, str(metric_type), None)) is not None:
-                        labels = [str(getattr(dump, label) or "unknown") for label in definition.labels]
+                        labels = [_label_value(getattr(dump, label)) for label in definition.labels]
                         families[metric_type].add_metric(labels, value)
+            health_labels = [_label_value(device.host), _label_value(device.alias)]
             for field_name in DEVICE_HEALTH_METRICS:
-                operational[f"tapo_device_{field_name}"].add_metric(
-                    [device.host, device.alias], float(getattr(device, field_name))
-                )
+                operational[f"tapo_device_{field_name}"].add_metric(health_labels, float(getattr(device, field_name)))
         operational["tapo_refresh_duration_seconds"].add_metric([], snapshot.refresh_duration)
         operational["tapo_refresh_in_progress"].add_metric([], float(snapshot.refresh_in_progress))
         operational["tapo_scrape_refresh_timeouts_total"].add_metric([], snapshot.scrape_timeouts)
