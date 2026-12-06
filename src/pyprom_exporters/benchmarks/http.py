@@ -22,11 +22,8 @@ from aiohttp import ClientSession
 
 from pyprom_exporters.benchmarks.scalability import Activity, Fleet, exporter_for, positive_integer, write_reports
 from pyprom_exporters.exporters.unifi_air import UniFiAirCollector, UniFiAirOptions, UniFiProtectClient
-from pyprom_exporters.metrics_http import register_exporters
+from pyprom_exporters.metrics_http import TAPO_PATH, UNIFI_AIR_PATH, register_exporters
 from pyprom_exporters.worker import CollectorWorker, start_workers
-
-TAPO_PATH = "/metrics/tapo"
-AIR_PATH = "/metrics/unifi-air-quality"
 
 
 def _bootstrap(count: int) -> bytes:
@@ -62,6 +59,13 @@ async def _request(session: ClientSession, port: int, path: str) -> tuple[float,
     return (time.perf_counter() - start) * 1000, len(payload)
 
 
+async def _request_batch(session: ClientSession, port: int, paths: list[str]) -> list[tuple[float, int]]:
+    # Keep all HTTP requests inside the measurement, including cleanup when a peer fails.
+    async with asyncio.TaskGroup() as group:
+        tasks = [group.create_task(_request(session, port, path)) for path in paths]
+    return [task.result() for task in tasks]
+
+
 async def _sample_lag(samples: list[float]) -> None:
     while True:
         start = time.perf_counter()
@@ -71,7 +75,7 @@ async def _sample_lag(samples: list[float]) -> None:
 
 async def _measure(count: int, paths: list[str], repeats: int, clients: int) -> list[dict[str, object]]:
     before = asyncio.all_tasks()
-    body = _bootstrap(count)
+    body = _bootstrap(count) if UNIFI_AIR_PATH in paths else b""
     polls = 0
     warmed = asyncio.Event()
     air = None
@@ -98,7 +102,7 @@ async def _measure(count: int, paths: list[str], repeats: int, clients: int) -> 
             if TAPO_PATH in paths:
                 tapo = exporter_for(count, 10)
                 workers.append(CollectorWorker(TAPO_PATH, tapo, tapo.discover))
-            if AIR_PATH in paths:
+            if UNIFI_AIR_PATH in paths:
                 air = UniFiAirCollector(
                     UniFiAirOptions(
                         enabled=True,
@@ -106,7 +110,7 @@ async def _measure(count: int, paths: list[str], repeats: int, clients: int) -> 
                         refresh_interval=1,
                     )
                 )
-                workers.append(CollectorWorker(AIR_PATH, air, air.start))
+                workers.append(CollectorWorker(UNIFI_AIR_PATH, air, air.start))
 
             try:
                 await start_workers(workers)
@@ -133,7 +137,7 @@ async def _measure(count: int, paths: list[str], repeats: int, clients: int) -> 
             fleet=count,
             scenario="mixed" if len(paths) > 1 else "single",
             controller_requests=polls,
-            bootstrap_bytes=len(body) if AIR_PATH in paths else 0,
+            bootstrap_bytes=len(body),
         )
     return rows
 
@@ -147,7 +151,7 @@ async def _measure_paths(
     try:
         for _ in range(repeats):
             requests = [path for _ in range(clients) for path in paths]
-            responses = await asyncio.gather(*(_request(session, port, path) for path in requests))
+            responses = await _request_batch(session, port, requests)
             for path, result in zip(requests, responses, strict=True):
                 samples[path].append(result)
     finally:
@@ -159,7 +163,7 @@ async def _measure_paths(
         raise RuntimeError(message)
     tracemalloc.start()
     try:
-        await asyncio.gather(*(_request(session, port, path) for path in paths))
+        await _request_batch(session, port, paths)
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
@@ -183,7 +187,7 @@ async def _measure_paths(
 async def _run(sizes: list[int], repeats: int, clients: int) -> dict[str, object]:
     rows = []
     for size in sizes:
-        for paths in ([TAPO_PATH], [AIR_PATH], [TAPO_PATH, AIR_PATH]):
+        for paths in ([TAPO_PATH], [UNIFI_AIR_PATH], [TAPO_PATH, UNIFI_AIR_PATH]):
             rows.extend(await _measure(size, paths, repeats, clients))
     return {"http_routes": rows, "settings": {"sizes": sizes, "repeats": repeats, "clients_per_path": clients}}
 

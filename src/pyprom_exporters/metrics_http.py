@@ -20,6 +20,10 @@ if TYPE_CHECKING:
     from pyprom_exporters.worker import CollectorWorker
 
 
+TAPO_PATH = "/metrics/tapo"
+UNIFI_AIR_PATH = "/metrics/unifi-air-quality"
+
+
 class _ThreadedServer(ThreadingMixIn, WSGIServer):
     daemon_threads = True
 
@@ -49,7 +53,9 @@ def register_exporters(
         if worker.path in routes:
             message = f"Duplicate scrape path: {worker.path}"
             raise ValueError(message)
-        registry = CollectorRegistry(auto_describe=False)
+        # Worker describe() is I/O-free. Auto-describing the built-in collectors also
+        # reserves their metric names, so custom measurements cannot shadow them.
+        registry = CollectorRegistry(auto_describe=True)
         GCCollector(registry=registry)
         PlatformCollector(registry=registry)
         ProcessCollector(registry=registry)
@@ -64,7 +70,7 @@ def register_exporters(
         ready, application = route
         if not ready.is_set():
             start_response("503 Service Unavailable", [("Content-Type", "text/plain")])
-            return [b"Collector initializing\n"]
+            return [b"Collector unavailable\n"]
         return application(environ, start_response)
 
     server = make_server(address, port, dispatch, server_class=_ThreadedServer, handler_class=_RequestHandler)

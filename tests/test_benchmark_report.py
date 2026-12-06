@@ -18,7 +18,7 @@ from urllib.parse import unquote
 
 import pytest
 
-from pyprom_exporters.benchmarks import scalability
+from pyprom_exporters.benchmarks import http, scalability
 from pyprom_exporters.benchmarks.report import render_html
 
 if TYPE_CHECKING:
@@ -320,3 +320,28 @@ def test_cached_serialization_performs_no_device_io(monkeypatch: pytest.MonkeyPa
             await exporter.cleanup()
 
     asyncio.run(scenario())
+
+
+def test_failed_http_benchmark_joins_other_scrapes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed scrape cannot continue consuming resources during the next measurement."""
+
+    async def exercise() -> None:
+        started, blocked, closed = (asyncio.Event() for _ in range(3))
+
+        async def request(_session: object, _port: int, path: str) -> tuple[float, int]:
+            if path == "/blocked":
+                started.set()
+                try:
+                    await blocked.wait()
+                finally:
+                    closed.set()
+            await started.wait()
+            message = "fixture request failed"
+            raise OSError(message)
+
+        monkeypatch.setattr(http, "_request", request)
+        with pytest.RaisesGroup(pytest.RaisesExc(OSError, match="fixture request failed")):
+            await http._request_batch(Mock(), 0, ["/blocked", "/failed"])
+        assert closed.is_set()
+
+    asyncio.run(exercise())
