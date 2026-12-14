@@ -1,4 +1,4 @@
-FROM python:3.14-slim AS builder
+FROM python:3.15-slim AS builder
 
 COPY --from=ghcr.io/astral-sh/uv:0.12.19 /uv /uvx /bin/
 WORKDIR /app
@@ -7,7 +7,7 @@ COPY pyproject.toml uv.lock README.md /app/
 COPY src /app/src
 RUN uv sync --locked --no-dev --no-editable
 
-FROM python:3.14-slim
+FROM python:3.15-slim
 
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
